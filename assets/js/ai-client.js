@@ -16,6 +16,21 @@
   // Optional usage/cache parameters. An endpoint that rejects them is retried once without them and remembered for this page.
   const OPTIONAL_REJECTED = /stream_options|include_usage|prompt_cache_key|unrecognized|unknown (?:field|param|argument|key|name)|extra (?:fields|inputs|parameters)|additional propert|not (?:permitted|allowed)/i;
   const plainEndpoints = new Set();
+  // reasoning_effort is sent only when the user sets it; a rejection is reported to the user, never retried.
+  const REASONING_REJECTED = /reasoning|effort/i;
+  const reasoningRejected = (text) => REASONING_REJECTED.test(String(text || '').slice(0, 65536));
+  // Only bare words from a "Supported values are: ..." hint are kept, so no upstream text is echoed.
+  function supportedValues(text) {
+    const match = /\bsupported values?(?:\s+(?:are|is))?\s*:?\s*([^.\n]{0,200})/i.exec(String(text || '').slice(0, 65536));
+    const words = match ? match[1].match(/[A-Za-z][A-Za-z0-9_-]{0,15}/g) || [] : [];
+    return [...new Set(words.filter((word) => !/^(?:and|or|are|is|the|values?|with|this|model)$/i.test(word)))].slice(0, 8);
+  }
+  function reasoningError(text) {
+    const error = fail('接口不支持当前的思考强度设置。');
+    error.code = 'REASONING_UNSUPPORTED';
+    error.supported = supportedValues(text);
+    return error;
+  }
   function imageError() {
     const error = fail('所选模型不支持图片输入：接口明确拒绝了图片内容。');
     error.code = 'IMAGE_UNSUPPORTED';
@@ -33,7 +48,15 @@
     return url.href;
   }
 
-  function httpError(status) {
+  // Some providers answer browser requests with 403 even when CORS is allowed, while the same request
+  // through the local relay succeeds, so a direct 403 also suggests the relay.
+  const DIRECT_FORBIDDEN = '请检查 API Key 及访问权限；部分服务商即使允许跨域，也会拒绝浏览器直连，可尝试改用本地转发（中转）方式。';
+  function httpError(status, direct = false) {
+    if (direct && status === 403) {
+      const error = fail('API 请求失败（HTTP 403）。' + DIRECT_FORBIDDEN);
+      error.code = 'DIRECT_FORBIDDEN';
+      return error;
+    }
     const advice = status === 401 || status === 403 ? '请检查 API Key 及访问权限。'
       : status === 429 ? '请求过于频繁或额度不足，请稍后重试并检查额度。'
       : status === 404 ? '请检查 API 地址和模型名称。'
@@ -194,18 +217,18 @@
     } catch (_) { return ''; }
   }
 
-  async function readJSON(response, images) {
+  async function readJSON(response, images, effort) {
     let body = '';
     await readBody(response, (text) => { body += text; });
     let data;
     try { data = JSON.parse(body); } catch (_) { throw fail('API 返回的 JSON 无效，未执行任何操作。'); }
-    if (data && data.error) throw images && imageRejected(JSON.stringify(data.error)) ? imageError() : fail('API 返回错误，未执行任何操作。请检查服务配置。');
+    if (data && data.error) { const text = JSON.stringify(data.error); throw effort && reasoningRejected(text) ? reasoningError(text) : images && imageRejected(text) ? imageError() : fail('API 返回错误，未执行任何操作。请检查服务配置。'); }
     const choice = data && Array.isArray(data.choices) && data.choices[0];
     if (!choice || !choice.message || choice.message.role !== 'assistant') throw fail('API 响应缺少有效的助手消息。');
     return result(choice.message.content == null ? null : choice.message.content, choice.message.tool_calls, choice.finish_reason, data.usage);
   }
 
-  async function readSSE(response, onDelta, images, onProgress) {
+  async function readSSE(response, onDelta, images, onProgress, effort) {
     let buffer = '';
     let dataLines = [];
     let text = '';
@@ -224,7 +247,7 @@
       if (data === '[DONE]') { done = true; return; }
       let chunk;
       try { chunk = JSON.parse(data); } catch (_) { throw fail('API 流包含无效的 JSON，未执行任何操作。'); }
-      if (chunk && chunk.error) throw images && imageRejected(JSON.stringify(chunk.error)) ? imageError() : fail('API 流返回错误，未执行任何操作。请检查服务配置。');
+      if (chunk && chunk.error) { const text = JSON.stringify(chunk.error); throw effort && reasoningRejected(text) ? reasoningError(text) : images && imageRejected(text) ? imageError() : fail('API 流返回错误，未执行任何操作。请检查服务配置。'); }
       if (!chunk || !Array.isArray(chunk.choices)) throw fail('API 流响应格式无效。');
       if (chunk.usage) usage = chunk.usage;
       if (!chunk.choices.length) {
@@ -319,6 +342,8 @@
     if (local) Object.assign(headers, relayHeaders(config), { 'X-FlowSketch-Target': target });
     const body = { model: config.model, messages, stream: !!config.stream };
     if (config.mode === 'tools') { body.tools = tools || []; body.tool_choice = toolChoice === 'none' ? 'none' : 'auto'; }
+    const effort = typeof config.reasoningEffort === 'string' && config.reasoningEffort.trim() ? config.reasoningEffort.trim() : '';
+    if (effort) body.reasoning_effort = effort;
     const extras = {};
     if (config.stream) extras.stream_options = { include_usage: true };
     if (typeof cacheKey === 'string' && cacheKey) extras.prompt_cache_key = cacheKey.slice(0, 64);
@@ -339,12 +364,13 @@
         if (response.ok) break;
         const status = response.status;
         const readable = status === 500 || (status >= 400 && status < 500 && ![401, 403, 408, 429].includes(status));
-        const text = readable && (useExtras || images) ? await readErrorText(response) : '';
+        const text = readable && (useExtras || images || effort) ? await readErrorText(response) : '';
+        if (effort && (status === 400 || status === 422) && reasoningRejected(text)) throw reasoningError(text);
         if (useExtras && (status === 400 || status === 422) && OPTIONAL_REJECTED.test(text)) { plainEndpoints.add(extrasKey); useExtras = false; continue; }
         if (images && readable && imageRejected(text)) throw imageError();
-        throw httpError(status);
+        throw httpError(status, !local);
       }
-      return await (config.stream ? readSSE(response, onDelta, images, onProgress) : readJSON(response, images));
+      return await (config.stream ? readSSE(response, onDelta, images, onProgress, effort) : readJSON(response, images, effort));
     } catch (error) {
       if ((signal && signal.aborted) || (error && error.name === 'AbortError')) throw fail('API 请求已取消或超时。');
       // Only our fixed, local messages are shown; network/server errors may contain credentials.

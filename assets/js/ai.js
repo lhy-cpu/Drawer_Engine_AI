@@ -3,10 +3,12 @@
   const $ = id => document.getElementById(id);
   if(window.FlowSketchEditor.readonly) { $('aiBtn').hidden=true;$('aiPanel').hidden=true;return; }
   const storageKey = 'flowsketch-ai-settings-v1';
-  const defaults = {apiUrl:'',key:'',model:'',vision:true,stream:true,mode:'tools',timeoutSeconds:600,contextTokens:128000,compressPercent:80,prune:false,connection:'direct',relayUrl:'http://127.0.0.1:18765',relayToken:''};
+  const defaults = {apiUrl:'',key:'',model:'',vision:true,stream:true,mode:'tools',timeoutSeconds:600,contextTokens:128000,compressPercent:80,prune:false,reasoningEffort:'',connection:'direct',relayUrl:'http://127.0.0.1:18765',relayToken:''};
   const validTimeout = value => Number.isInteger(value)&&value>=10&&value<=3600;
   const validContext = value => Number.isInteger(value)&&value>=2000&&value<=10000000;
   const validPercent = value => Number.isInteger(value)&&value>=10&&value<=95;
+  // Free-form reasoning_effort value (models differ: minimal/low/medium/high/xhigh/none…); empty means not sent.
+  const validEffort = value => typeof value==='string'&&(value===''||/^[A-Za-z0-9_-]{1,32}$/.test(value));
   // Shown once to users whose saved settings predate compression, until they confirm the new context fields.
   const upgradeNoticeKey = 'flowsketch-ai-compression-notice-v1';
   let config = {...defaults}, turns = [], summary = null, attachments = [], controller = null, busy = false;
@@ -168,7 +170,7 @@
     return stripped;
   }
   function stopRequest(reason) {if(busy){stopReason=reason;controller?.abort();}}
-  const settingsFields = ['aiUrl','aiKey','aiModel','aiVision','aiStream','aiMode','aiTimeout','aiContextTokens','aiCompressPercent','aiPrune','aiConnection','aiRelayUrl','aiRelayToken'];
+  const settingsFields = ['aiUrl','aiKey','aiModel','aiVision','aiStream','aiMode','aiTimeout','aiContextTokens','aiCompressPercent','aiPrune','aiReasoning','aiConnection','aiRelayUrl','aiRelayToken'];
   let legacySettings = false;
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey));
@@ -181,6 +183,7 @@
       contextTokens:validContext(saved.contextTokens)?saved.contextTokens:defaults.contextTokens,
       compressPercent:validPercent(saved.compressPercent)?saved.compressPercent:defaults.compressPercent,
       prune:typeof saved.prune==='boolean'?saved.prune:defaults.prune,
+      reasoningEffort:validEffort(saved.reasoningEffort)?saved.reasoningEffort:defaults.reasoningEffort,
       connection:saved.connection==='local'?'local':'direct',
       relayUrl:typeof saved.relayUrl==='string'?saved.relayUrl:defaults.relayUrl,relayToken:''
     };
@@ -193,13 +196,13 @@
     $('aiUrl').value=config.apiUrl; $('aiKey').value=config.key; $('aiModel').value=config.model;
     $('aiVision').checked=config.vision; $('aiStream').checked=config.stream; $('aiMode').value=config.mode;
     $('aiTimeout').value=config.timeoutSeconds;
-    $('aiContextTokens').value=config.contextTokens;$('aiCompressPercent').value=config.compressPercent;$('aiPrune').checked=config.prune;
+    $('aiContextTokens').value=config.contextTokens;$('aiCompressPercent').value=config.compressPercent;$('aiPrune').checked=config.prune;$('aiReasoning').value=config.reasoningEffort;
     $('aiConnection').value=config.connection;$('aiRelayUrl').value=config.relayUrl;$('aiRelayToken').value=config.relayToken;
     syncConfig();
   }
   function syncConfig() {
     $('aiRelaySettings').hidden=config.connection!=='local';$('aiRelayTest').hidden=config.connection!=='local';$('aiDirectTest').hidden=config.connection==='local';if(config.connection==='local')$('aiDirectResult').hidden=true;
-    $('aiModelBadge').textContent=config.model ? `${config.model} · ${config.vision?'文字 + 图片':'文字'}`:'配置后开始创作';
+    $('aiModelBadge').textContent=config.model ? `${config.model} · ${config.vision?'文字 + 图片':'文字'}${config.reasoningEffort?` · 思考 ${config.reasoningEffort}`:''}`:'配置后开始创作';
     $('aiAttach').disabled=busy||!config.vision;
     $('aiAttach').title=config.vision?'添加参考图片（最多 4 张）':'请先启用模型支持图片输入';
     if(!config.vision) {attachments=[];pruneAssets();imageGeneration++;renderAttachments();}
@@ -224,10 +227,12 @@
     if(!contextValue||!validContext(contextTokens))throw Error('上下文大小必须填写 2000–10000000 之间的整数（单位 tokens）。');
     const percentValue=$('aiCompressPercent').value.trim(),compressPercent=Number(percentValue);
     if(!percentValue||!validPercent(compressPercent))throw Error('压缩触发百分比必须填写 10–95 之间的整数。');
+    const reasoningEffort=$('aiReasoning').value.trim();
+    if(!validEffort(reasoningEffort))throw Error('思考强度只能包含字母、数字、下划线或横线（最多 32 个字符），留空表示不发送。');
     const next={apiUrl:$('aiUrl').value.trim(),key:$('aiKey').value.trim(),model:$('aiModel').value.trim(),
-      vision:$('aiVision').checked,stream:$('aiStream').checked,mode:$('aiMode').value,timeoutSeconds,contextTokens,compressPercent,prune:$('aiPrune').checked,
+      vision:$('aiVision').checked,stream:$('aiStream').checked,mode:$('aiMode').value,timeoutSeconds,contextTokens,compressPercent,prune:$('aiPrune').checked,reasoningEffort,
       connection:$('aiConnection').value==='local'?'local':'direct',relayUrl:$('aiRelayUrl').value.trim(),relayToken:$('aiRelayToken').value.trim()};
-    if(['apiUrl','model','mode','vision'].some(key=>next[key]!==config[key]))usageMark=null;
+    if(['apiUrl','model','mode','vision','reasoningEffort'].some(key=>next[key]!==config[key]))usageMark=null;
     config=next;
     syncConfig();
     const {relayToken:sessionToken,...saved}=config;
@@ -340,7 +345,8 @@
       if(directCheck!==check)return;
       const allowed='跨域（CORS）已允许当前网页';
       if(ok)directResult(`✓ 连接成功：接口可以访问，${allowed}，可以直接使用。`);
-      else if(status===401||status===403)directResult(`${allowed}，但接口拒绝了 API Key（HTTP ${status}），请检查 Key 及访问权限。`,{error:true});
+      else if(status===401)directResult(`${allowed}，但接口拒绝了 API Key（HTTP 401），请检查 Key 及访问权限。`,{error:true});
+      else if(status===403)directResult(`${allowed}，但接口拒绝了访问（HTTP 403）。请检查 Key 及访问权限；部分服务商即使允许跨域，也会拒绝浏览器直连，可尝试改用本地转发（中转）方式。`,{error:true,relay:true});
       else if(status===404)directResult(`${allowed}，但接口返回 HTTP 404，请检查 API 地址和模型名。`,{error:true});
       else if(status===429)directResult(`${allowed}，但请求被限流或额度不足（HTTP 429），请稍后重试并检查额度。`,{error:true});
       else if(status>=500)directResult(`${allowed}，但服务暂时异常（HTTP ${status}），请稍后重试。`,{error:true});
@@ -406,8 +412,14 @@
     syncSelection();renderTargets();$('aiActivity').hidden=!value;
     if(!value)$('aiPrompt').focus();
   }
-  function scrollChat() {
-    const log=$('aiMessages');log.scrollTop=log.scrollHeight;
+  // Follow streamed output only while the reader is at the bottom, like chat apps: scrolling up stops the
+  // follow until they return to the bottom. Follow scrolls are instant, because the panel's smooth scrolling
+  // restarted on every streamed chunk would keep dragging the reader back down.
+  let followChat=true;
+  $('aiMessages').addEventListener('scroll',()=>{const log=$('aiMessages');followChat=log.scrollHeight-log.scrollTop-log.clientHeight<48;},{passive:true});
+  function scrollChat(force=false) {
+    const log=$('aiMessages');if(force)followChat=true;if(!followChat)return;
+    if(typeof log.scrollTo==='function')log.scrollTo({top:log.scrollHeight,behavior:'instant'});else log.scrollTop=log.scrollHeight;
   }
   function message(role,text='',images=[]) {
     $('aiWelcome').hidden=true;
@@ -419,7 +431,7 @@
       bindCrop(img,item);
     });node.append(list);}
     const body=document.createElement('div');body.className='ai-message-body';body.textContent=text;node.append(body);
-    $('aiMessages').append(node);scrollChat();return {node,body};
+    $('aiMessages').append(node);scrollChat(role==='user');return {node,body};
   }
   // Assistant replies render Markdown and LaTeX; plain text keeps the cheap textContent path.
   function setReply(body,value) {
@@ -518,6 +530,39 @@
     return parsed.operations;
   }
   $('aiStop').onclick=()=>stopRequest('user');
+  // Unsupported reasoning_effort: let the user correct the value or switch it off, then resend the message.
+  function reasoningDialog(value,supported,resend) {
+    const editor=window.FlowSketchEditor;
+    if(!editor.showDialog){$('aiSettings').open=true;$('aiReasoning').focus();return;}
+    const body=document.createElement('div');body.className='ai-reasoning-dialog';
+    const intro=document.createElement('p');intro.textContent=`所选模型「${config.model}」不接受思考强度「${value}」（以 reasoning_effort 发送），本条消息没有发送。`;
+    const label=document.createElement('label');label.textContent='思考强度';label.htmlFor='aiReasoningFix';
+    const input=document.createElement('input');input.className='field';input.id='aiReasoningFix';input.value=value;input.autocomplete='off';input.spellcheck=false;input.setAttribute('list','aiReasoningOptions');
+    const status=document.createElement('p');status.className='ai-settings-status';status.setAttribute('role','status');
+    body.append(intro);
+    if(supported.length){
+      const options=document.createElement('div');options.className='ai-reasoning-options';
+      const caption=document.createElement('span');caption.textContent='接口提示支持：';options.append(caption);
+      for(const item of supported){const chip=document.createElement('button');chip.type='button';chip.className='btn';chip.textContent=item;chip.onclick=()=>{input.value=item;input.focus();};options.append(chip);}
+      body.append(options);
+    }
+    const tip=document.createElement('p');tip.className='hint';tip.textContent='改成模型支持的值后重新发送，或关闭思考强度（不发送该参数）。设置会同步保存到「接口与模型设置」。';
+    body.append(label,input,tip,status);
+    const apply=effort=>{
+      if(busy)return;
+      if(!validEffort(effort)){status.textContent='思考强度只能包含字母、数字、下划线或横线（最多 32 个字符）。';input.focus();return;}
+      $('aiReasoning').value=effort;
+      try{readSettings();}catch(e){status.textContent=e.message;return;}
+      editor.closeDialog();return resend();
+    };
+    input.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.isComposing){event.preventDefault();apply(input.value.trim());}});
+    editor.showDialog('思考强度不受支持',body,[
+      {label:'取消',onClick:()=>editor.closeDialog()},
+      {label:'关闭思考强度并发送',onClick:()=>apply('')},
+      {label:'使用此值重新发送',primary:true,onClick:()=>apply(input.value.trim())}
+    ]);
+    setTimeout(()=>{input.focus();input.select?.();},0);
+  }
   async function send(event) {
     event.preventDefault();if(busy)return;
     try{readSettings();window.FlowSketchEditor.assertEditable();validateConfig();}catch(e){$('aiSettings').open=true;$('aiSettingsStatus').textContent=e.message;return;}
@@ -571,6 +616,7 @@
         notice(`已将较早的 ${count} 轮对话压缩为交接摘要（约 ${formatTokens(before)} → ${formatTokens(measure())} tokens）。`);
       }catch(error){
         if(signal.aborted)throw new DOMException('Aborted','AbortError');
+        if(error.code==='REASONING_UNSUPPORTED')throw error;
         // Like Codex on overflow: drop the oldest turns for this request only, keeping recent context intact.
         compactFailed=true;usageMark=null;
         while(omitted<turns.length-1&&measure()>=contextLimit)omitted++;
@@ -801,6 +847,24 @@
     }catch(e){
       if(pending){pending.node.classList.remove('pending');if(pending.body.textContent==='正在思考…')pending.body.textContent='回复中断。';}
       if(!applied){const index=turns.lastIndexOf(turn);if(index>=0){turns.splice(index,1);usageMark=null;}pruneAssets();}
+      if(!signal.aborted&&e.code==='REASONING_UNSUPPORTED'){
+        const value=requestConfig.reasoningEffort,supported=Array.isArray(e.supported)?e.supported:[];
+        const resend=()=>{
+          if(busy)return;
+          const sameFile=window.FlowSketchEditor.snapshot().fileId===requestFileId;
+          if(applied&&!sameFile){notice('已切换文件，无法继续上一条请求，请重新描述需求。');return;}
+          $('aiPrompt').value=applied?'请继续完成上一条请求：已应用的修改保留在当前画布上，请根据最新画布数据检查并补全剩余部分。':text;
+          targetIds=sameFile?currentTargets(targets):[];renderTargets();
+          attachments=config.vision&&sameFile&&!applied?images.slice():[];
+          for(const item of attachments)assetRegistry.set(item.assetId,{src:item.url,name:item.name,width:item.width,height:item.height});
+          pruneAssets();renderAttachments();return send({preventDefault(){}});
+        };
+        const hint=notice(`接口不接受思考强度「${value}」，本条消息没有发送。${supported.length?`接口提示支持：${supported.join('、')}。`:''}请修改思考强度，或关闭后重新发送。`+(applied?' 已完成的修改仍保留，可撤销。':''),true);
+        const fix=document.createElement('button');fix.type='button';fix.className='btn';fix.textContent='修改思考强度';
+        fix.onclick=()=>{if(!busy)reasoningDialog(value,supported,resend);};hint.node.append(fix);
+        $('aiStatus').textContent='思考强度不受支持';scrollChat();
+        reasoningDialog(value,supported,resend);return;
+      }
       if(!signal.aborted&&e.code==='IMAGE_UNSUPPORTED'&&requestConfig.vision){
         disableVision();
         const resumable=applied||text||targets.length;
@@ -823,9 +887,9 @@
       const interrupted=/连接失败|流意外中断|缺少结束标记|Failed to fetch|network/i.test(e.message||'');
       const detail=timedOut?`请求超过 ${requestConfig.timeoutSeconds} 秒，已停止。`:signal.aborted?(stopReason==='document'?'已切换文件，停止当前生成。':'已停止生成。'):e instanceof SyntaxError?'AI 返回的编辑 JSON 无法解析，未应用本批修改。':interrupted?`${e.message} 页面总时限为 ${requestConfig.timeoutSeconds} 秒；也可检查上游或 Nginx 的 proxy_read_timeout，当前信息无法确定中断原因。`:e.message;
       const failure=notice(detail+(applied?' 已完成的修改仍保留，可撤销。':''),!signal.aborted);
-      if(!signal.aborted&&['NETWORK_OR_CORS','LOCAL_RELAY_UNAVAILABLE'].includes(e.code)){
+      if(!signal.aborted&&['NETWORK_OR_CORS','DIRECT_FORBIDDEN','LOCAL_RELAY_UNAVAILABLE'].includes(e.code)){
         const setup=document.createElement('button');setup.type='button';setup.className='btn';
-        setup.textContent=e.code==='NETWORK_OR_CORS'?'使用本地转发':'检查本地转发设置';setup.onclick=openRelaySetup;failure.node.append(setup);
+        setup.textContent=e.code==='NETWORK_OR_CORS'?'使用本地转发':e.code==='DIRECT_FORBIDDEN'?'尝试本地转发（中转）':'检查本地转发设置';setup.onclick=openRelaySetup;failure.node.append(setup);
       }
       $('aiStatus').textContent=timedOut?'已达请求总时限':signal.aborted?(stopReason==='document'?'文件切换 · 已停止':'已停止'):interrupted?'连接或上游回复中断':'请求失败';
       if(stopReason==='document')return;

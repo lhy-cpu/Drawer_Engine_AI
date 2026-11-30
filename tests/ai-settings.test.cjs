@@ -39,7 +39,7 @@ function harness(saved, complete = async () => ({ content: '完成' }), apply = 
   const nodes = new Map();
   const get = id => { if (!nodes.has(id)) nodes.set(id, element()); return nodes.get(id); };
   const stored = new Map([...(saved === undefined ? [] : [[storageKey, JSON.stringify(saved)]]), ...(options.storage || [])]);
-  const timers = [], cleared = [], calls = [], intervals = [], clearedIntervals = [], instructions = [], applications = [], captures = [];
+  const timers = [], cleared = [], calls = [], intervals = [], clearedIntervals = [], instructions = [], applications = [], captures = [], dialogs = [];
   let now = 0, endPreviews = 0; const documentListeners = new Map(), drawn = [], previews = [];
   const document = {
     getElementById: get, createElement: tag => tag === 'canvas' ? {
@@ -60,7 +60,7 @@ function harness(saved, complete = async () => ({ content: '完成' }), apply = 
     setInterval: (callback, delay) => {const interval={callback,delay};intervals.push(interval);return interval;},
     clearInterval: interval => clearedIntervals.push(interval),
     window: {
-      FlowSketchEditor: { preview: (...args) => { previews.push(args); return options.preview ? options.preview(...args) : true; }, endPreview: () => { endPreviews++; }, openRelayHelp: () => options.openRelayHelp?.(), readonly: false, assertEditable() {}, fingerprint: () => options.fingerprint?.()??'same', snapshot: () => options.snapshot?.()??({}), apply: (...args) => {applications.push(args);return apply(...args);}, capture: (...args) => {captures.push(args);return options.capture?options.capture(...args):Promise.reject(Error('capture unavailable'));}, fit() {} },
+      FlowSketchEditor: { showDialog: (...args) => { dialogs.push({ args, closed: false }); }, closeDialog: () => { const open = dialogs.findLast(d => !d.closed); if (open) open.closed = true; }, preview: (...args) => { previews.push(args); return options.preview ? options.preview(...args) : true; }, endPreview: () => { endPreviews++; }, openRelayHelp: () => options.openRelayHelp?.(), readonly: false, assertEditable() {}, fingerprint: () => options.fingerprint?.()??'same', snapshot: () => options.snapshot?.()??({}), apply: (...args) => {applications.push(args);return apply(...args);}, capture: (...args) => {captures.push(args);return options.capture?options.capture(...args):Promise.reject(Error('capture unavailable'));}, fit() {} },
       FlowSketchAIEngine: { describe: snapshot => snapshot },
       FlowSketchAIStream: require('../assets/js/ai-stream.js'),
       FlowSketchAIMarkdown: require('../assets/js/ai-markdown.js'),
@@ -71,7 +71,7 @@ function harness(saved, complete = async () => ({ content: '完成' }), apply = 
   };
   vm.runInNewContext(source, context, { filename: 'assets/js/ai.js' });
   return {
-    get, stored, drawn, previews, get endPreviews() { return endPreviews; }, timers, cleared, calls, intervals, clearedIntervals, instructions, applications, captures,
+    get, stored, drawn, previews, dialogs, get endPreviews() { return endPreviews; }, timers, cleared, calls, intervals, clearedIntervals, instructions, applications, captures,
     tick: seconds => {now=seconds*1000;intervals.forEach(item=>item.callback());},
     documentEvent: type => documentListeners.get(type)?.(),
     send: (text = '画图') => { get('aiPrompt').value = text; return get('aiForm').emit('submit'); },
@@ -924,6 +924,10 @@ test('direct connection test is shown only for direct mode and explains each out
     assert.match(h.get('aiDirectStatus').textContent, text);
     assert.equal(h.get('aiUseRelay').hidden, true);
   }
+  const forbidden = harness(configured, undefined, undefined, undefined, { checkDirect: async () => ({ ok: false, status: 403 }) });
+  await forbidden.get('aiDirectTest').onclick();
+  assert.match(forbidden.get('aiDirectStatus').textContent, /拒绝了访问（HTTP 403）.*即使允许跨域，也会拒绝浏览器直连，可尝试改用本地转发（中转）方式/);
+  assert.equal(forbidden.get('aiUseRelay').hidden, false, 'a direct 403 offers the relay');
   const local = harness({ ...configured, connection: 'local' });
   assert.equal(local.get('aiDirectTest').hidden, true);
   assert.equal(local.get('aiRelayTest').hidden, false);
@@ -990,4 +994,108 @@ test('cleanup is off by default: the same history goes straight to the handoff s
   assert.match(h.get('aiContextUsage').title, /^(?!.*先清理).*把较早的对话压缩为摘要/);
   h.get('aiPrune').checked = true;h.get('aiPrune').emit('input');
   assert.equal(JSON.parse(h.stored.get(storageKey)).prune, true);
+});
+
+const reasoningRejection = supported => { const error = Error('接口不支持当前的思考强度设置。'); error.code = 'REASONING_UNSUPPORTED'; error.supported = supported; return error; };
+const dialogAction = (dialog, label) => dialog.args[2].find(action => action.label === label);
+const dialogInput = dialog => dialog.args[1].children.find(child => child.id === 'aiReasoningFix');
+
+test('reasoning effort is a free-form saved setting, empty by default and validated', async () => {
+  assert.equal(harness().get('aiReasoning').value, '');
+  assert.equal(harness({ ...configured, reasoningEffort: 'xhigh' }).get('aiReasoning').value, 'xhigh');
+  for (const reasoningEffort of [7, 'high!', 'x'.repeat(33)]) assert.equal(harness({ ...configured, reasoningEffort }).get('aiReasoning').value, '');
+  const h = harness(configured);
+  await h.send('a');assert.equal(h.calls[0].config.reasoningEffort, '');
+  h.get('aiReasoning').value = '  high ';h.get('aiReasoning').emit('input');
+  assert.equal(JSON.parse(h.stored.get(storageKey)).reasoningEffort, 'high');
+  assert.match(h.get('aiModelBadge').textContent, /思考 high/);
+  await h.send('b');assert.equal(h.calls[1].config.reasoningEffort, 'high');
+  h.get('aiReasoning').value = 'high effort';h.get('aiReasoning').emit('input');
+  assert.match(h.get('aiSettingsStatus').textContent, /字母、数字、下划线或横线/);
+  await h.send('c');assert.equal(h.calls.length, 2, 'an invalid value blocks sending');
+  assert.equal(JSON.parse(h.stored.get(storageKey)).reasoningEffort, 'high');
+});
+
+test('a rejected reasoning effort opens a dialog to change the value and resend the same message', async () => {
+  const h = harness({ ...configured, reasoningEffort: 'xhigh' }, async options => { if (options.config.reasoningEffort === 'xhigh') throw reasoningRejection(['low', 'medium', 'high']); return { content: '完成' }; });
+  await h.send('画三个节点');
+  assert.equal(h.dialogs.length, 1);
+  const [dialog] = h.dialogs;
+  assert.equal(dialog.args[0], '思考强度不受支持');
+  assert.match(dialog.args[1].children[0].textContent, /不接受思考强度「xhigh」/);
+  assert.deepEqual(Array.from(dialog.args[1].children[1].children.slice(1), chip => chip.textContent), ['low', 'medium', 'high']);
+  assert.deepEqual(Array.from(dialog.args[2], action => action.label), ['取消', '关闭思考强度并发送', '使用此值重新发送']);
+  assert.match(h.notices(), /接口不接受思考强度「xhigh」，本条消息没有发送。接口提示支持：low、medium、high/);
+  assert.equal(h.get('aiStatus').textContent, '思考强度不受支持');
+  dialogInput(dialog).value = 'bad value';await dialogAction(dialog, '使用此值重新发送').onClick();
+  assert.equal(dialog.closed, false);assert.equal(h.calls.length, 1);
+  dialog.args[1].children[1].children[3].onclick();
+  assert.equal(dialogInput(dialog).value, 'high', 'a suggested value fills the input');
+  await dialogAction(dialog, '使用此值重新发送').onClick();
+  assert.equal(dialog.closed, true);
+  assert.equal(h.calls.length, 2);assert.equal(h.calls[1].config.reasoningEffort, 'high');
+  assert.deepEqual(userTexts(h.calls[1]), ['画三个节点'], 'the failed turn is not repeated in the context');
+  assert.equal(h.get('aiReasoning').value, 'high');assert.equal(JSON.parse(h.stored.get(storageKey)).reasoningEffort, 'high');
+});
+
+test('the dialog can switch reasoning effort off; dismissing it leaves a button to reopen it', async () => {
+  const h = harness({ ...configured, reasoningEffort: 'max' }, async options => { if (options.config.reasoningEffort) throw reasoningRejection([]); return { content: '完成' }; });
+  await h.send('改成蓝色');
+  const [dialog] = h.dialogs;
+  assert.equal(dialog.args[1].children.some(child => child.className === 'ai-reasoning-options'), false, 'no suggestions without a hint from the API');
+  await dialogAction(dialog, '取消').onClick();
+  assert.equal(dialog.closed, true);assert.equal(h.calls.length, 1);
+  await findButton(h, '修改思考强度').onclick();
+  const reopened = h.dialogs[1];
+  await dialogAction(reopened, '关闭思考强度并发送').onClick();
+  assert.equal(h.calls.length, 2);assert.equal(h.calls[1].config.reasoningEffort, '');
+  assert.equal(JSON.parse(h.stored.get(storageKey)).reasoningEffort, '');
+  assert.deepEqual(userTexts(h.calls[1]), ['改成蓝色']);
+});
+
+test('a reasoning rejection during compaction goes to the dialog instead of dropping history', async () => {
+  const h = harness({ ...configured, contextTokens: 20000, compressPercent: 50 }, async options => {
+    if (options.config.reasoningEffort === 'xhigh') throw reasoningRejection(['high']);
+    return options.messages.at(-1).content.includes?.('请暂停当前任务') ? { content: '摘要' } : { content: '完成' };
+  });
+  const big = n => `turn-${n} ` + 'x'.repeat(16000);
+  await h.send(big(1));await h.send(big(2));
+  h.get('aiReasoning').value = 'xhigh';h.get('aiReasoning').emit('input');
+  await h.send(big(3));
+  assert.equal(h.dialogs.length, 1);assert.doesNotMatch(h.notices(), /压缩失败/);
+  dialogInput(h.dialogs[0]).value = 'high';await dialogAction(h.dialogs[0], '使用此值重新发送').onClick();
+  assert.match(h.calls.at(-1).messages[1].content, /^（系统交接）/);
+});
+
+test('streaming follows the chat only while the reader stays at the bottom', async () => {
+  let progress, finish;
+  let calls = 0;
+  const h = harness(configured, options => { progress = options.onProgress; return ++calls === 1 ? new Promise(resolve => { finish = resolve; }) : Promise.resolve({ content: '完成' }); });
+  const log = h.get('aiMessages'), jumps = [];
+  Object.assign(log, { scrollHeight: 1000, clientHeight: 400, scrollTop: 600, scrollTo({ top, behavior }) { jumps.push(behavior); this.scrollTop = Math.min(top, this.scrollHeight - this.clientHeight); } });
+  const grow = () => { log.scrollHeight += 50; };
+  const sending = h.send('画图');
+  assert.ok(jumps.length > 0 && jumps.every(behavior => behavior === 'instant'), 'sending scrolls to the newest message without smooth animation');
+  jumps.length = 0;
+  grow(); progress({ type: 'reasoning', text: '思考' }); assert.equal(jumps.length, 1, 'at the bottom: follow the thinking output');
+  log.scrollTop = 100; log.emit('scroll');
+  for (let n = 0; n < 20; n++) { grow(); progress({ type: 'reasoning', text: '思考'.repeat(n + 2) }); }
+  assert.equal(jumps.length, 1, 'after scrolling up, streamed thinking never pulls the reader back');
+  assert.equal(log.scrollTop, 100);
+  log.scrollTop = log.scrollHeight - log.clientHeight - 20; log.emit('scroll');
+  grow(); progress({ type: 'reasoning', text: '思考'.repeat(30) }); assert.equal(jumps.length, 2, 'back near the bottom: following resumes');
+  finish({ content: '完成' }); await sending;
+  log.scrollTop = 0; log.emit('scroll'); jumps.length = 0;
+  await h.send('下一条'); assert.ok(jumps.length > 0, 'sending a new message re-attaches to the bottom');
+});
+
+test('a direct 403 while chatting suggests the local relay and offers a button to set it up', async () => {
+  let opened = 0;
+  const forbidden = () => { const error = Error('API 请求失败（HTTP 403）。请检查 API Key 及访问权限；部分服务商即使允许跨域，也会拒绝浏览器直连，可尝试改用本地转发（中转）方式。'); error.code = 'DIRECT_FORBIDDEN'; return error; };
+  const h = harness(configured, async () => { throw forbidden(); }, undefined, undefined, { openRelayHelp: () => opened++ });
+  await h.send('画图');
+  assert.match(h.notices(), /HTTP 403.*可尝试改用本地转发（中转）方式/);
+  findButton(h, '尝试本地转发（中转）').onclick();
+  assert.equal(opened, 1);assert.equal(h.get('aiConnection').value, 'local');
+  assert.ok(findButton(h, '重新发送这条消息'), 'the message can still be resent');
 });

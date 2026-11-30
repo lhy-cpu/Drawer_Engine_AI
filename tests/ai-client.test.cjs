@@ -387,3 +387,27 @@ test('an endpoint that rejects the optional cache parameters is retried once wit
   await assert.rejects(other.complete({ config, messages: [], cacheKey: 'k' }), /HTTP 400/);
   assert.equal(bodies.length - before, 1, 'unrelated 400 errors are not retried');
 });
+
+test('reasoning_effort is sent only when set and a rejection is reported without retrying or echoing upstream text', async () => {
+  const bodies = [];
+  const ok = client(async (_url, options) => { bodies.push(JSON.parse(options.body)); return json(wire()); });
+  await ok.complete({ config, messages: [] });assert.equal('reasoning_effort' in bodies[0], false);
+  await ok.complete({ config: { ...config, reasoningEffort: ' high ' }, messages: [] });assert.equal(bodies[1].reasoning_effort, 'high');
+  const reply = (status, message) => async (_url, options) => { bodies.push(JSON.parse(options.body)); return new Response(JSON.stringify({ error: { message } }), { status }); };
+  const before = bodies.length;
+  await assert.rejects(client(reply(400, "Unsupported value: 'reasoning_effort' does not support 'xhigh' with this model. Supported values are: 'low', 'medium', and 'high'. secret-key")).complete({ config: { ...config, reasoningEffort: 'xhigh' }, messages: [], cacheKey: 'k' }),
+    error => error.code === 'REASONING_UNSUPPORTED' && JSON.stringify(error.supported) === '["low","medium","high"]' && !error.message.includes('secret') && !error.message.includes('xhigh'));
+  assert.equal(bodies.length - before, 1, 'not retried even though optional cache parameters were sent');
+  await assert.rejects(client(reply(400, 'Unrecognized request argument supplied: reasoning_effort')).complete({ config: { ...config, reasoningEffort: 'low' }, messages: [], cacheKey: 'k' }),
+    error => error.code === 'REASONING_UNSUPPORTED' && error.supported.length === 0);
+  await assert.rejects(client(reply(400, 'reasoning is unavailable')).complete({ config, messages: [] }), error => error.code === undefined && /HTTP 400/.test(error.message), 'no effort sent: an ordinary error');
+  await assert.rejects(client(async () => json({ error: { message: 'Invalid reasoning effort' } })).complete({ config: { ...config, reasoningEffort: 'turbo' }, messages: [] }), error => error.code === 'REASONING_UNSUPPORTED');
+});
+
+test('a direct 403 suggests trying the local relay; a 403 through the relay does not', async () => {
+  await assert.rejects(request(client(async () => new Response('secret-key', { status: 403 }))),
+    error => error.code === 'DIRECT_FORBIDDEN' && /HTTP 403/.test(error.message) && /可尝试改用本地转发（中转）方式/.test(error.message) && !error.message.includes('secret-key'));
+  await assert.rejects(request(client(async () => new Response('', { status: 401 }))), error => error.code === undefined && /请检查 API Key 及访问权限。$/.test(error.message));
+  const relayed = { config: { ...config, connection: 'local', relayUrl: 'http://127.0.0.1:18765', relayToken: 'token' } };
+  await assert.rejects(request(client(async () => new Response('', { status: 403 })), relayed), error => error.code === undefined && /HTTP 403/.test(error.message) && !/本地转发（中转）/.test(error.message));
+});
