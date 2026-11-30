@@ -6,7 +6,7 @@
   <title>FlowSketch · 流程说明图绘制引擎</title>
   <link rel="icon" type="image/svg+xml" href="assets/flowsketch-icon.svg">
   <link rel="stylesheet" href="assets/vendor/katex.min.css">
-  <link rel="stylesheet" href="assets/css/ai.css?v=20261128.4">
+  <link rel="stylesheet" href="assets/css/ai.css?v=20261130.2">
   <link rel="stylesheet" href="assets/css/ai-relay-help.css?v=20261029.3">
   <link rel="stylesheet" href="assets/css/ai-preview.css?v=20261029.3">
   <link rel="stylesheet" href="assets/css/image-editor.css?v=20261012.1">
@@ -69,6 +69,11 @@
     <aside class="right"><div class="panel-head">属性</div><div class="prop-content" id="properties"></div></aside>
     <aside id="aiPanel" class="ai-panel" aria-label="AI 助手" hidden>
       <div class="ai-head"><div><strong>✦ AI 助手</strong><span id="aiModelBadge">配置后开始创作</span></div><button class="btn icon" id="aiClose" title="关闭 AI 面板" aria-label="关闭 AI 面板">×</button></div>
+      <div id="aiUpgradeNotice" class="ai-upgrade-notice" role="note" hidden>
+        <strong>AI 对话已改为自动压缩</strong>
+        <p>原「上下文轮数」限制已取消。现在会携带完整对话，并且只在末尾追加，便于命中接口缓存、降低费用。占用达到「压缩触发百分比」时，先清理较早的截图和工具结果；仍不足时，由模型把较早的对话压缩为交接摘要。请按所用模型的上下文窗口填写设置中的「上下文大小」和「压缩触发百分比」，然后点击「保存并收起」。</p>
+        <div class="ai-upgrade-actions"><button type="button" class="btn primary" id="aiUpgradeFill">去填写</button><button type="button" class="btn" id="aiUpgradeDismiss">使用当前值</button></div>
+      </div>
       <details id="aiSettings" class="ai-settings" open>
         <summary><span>接口与模型设置</span><span id="aiConfigState">仅存本机</span></summary>
         <div class="ai-settings-body">
@@ -87,8 +92,11 @@
           <div id="aiVisionTestResult" class="ai-vision-test" hidden><img id="aiVisionTestImage" alt="发送给模型的测试图片"><p id="aiVisionStatus" class="ai-settings-status" role="status"></p></div>
           <label for="aiTimeout">请求超时（秒）</label><input class="field" id="aiTimeout" type="number" min="10" max="3600" step="1" value="600" aria-describedby="aiTimeoutHint">
           <p id="aiTimeoutHint" class="ai-privacy">本次发送的总时限，包含工具调用的多轮请求；默认 600 秒，可设置 10–3600 秒。</p>
-          <label for="aiHistory">上下文轮数</label><input class="field" id="aiHistory" type="number" min="1" max="100" step="1" value="24" aria-describedby="aiHistoryHint">
-          <p id="aiHistoryHint" class="ai-privacy">默认发送最近 24 轮，可设置 1–100 轮，本次发送也计入。1 轮包含用户输入、AI 回复和该轮工具调用；当前页面最多保留 100 轮，调大后可恢复仍保留的历史。更多上下文会增加请求大小与模型用量。</p>
+          <div id="aiContextGroup" class="ai-context-group">
+            <div class="ai-context-row"><div><label for="aiContextTokens">上下文大小（tokens）</label><input class="field" id="aiContextTokens" type="number" min="2000" max="10000000" step="1000" value="128000" aria-describedby="aiContextHint"></div><div><label for="aiCompressPercent">压缩触发百分比（%）</label><input class="field" id="aiCompressPercent" type="number" min="10" max="95" step="1" value="80" aria-describedby="aiContextHint"></div></div>
+            <label class="check ai-prune-option"><input id="aiPrune" type="checkbox" aria-describedby="aiContextHint"> 压缩前先清理较早的截图与工具结果</label>
+            <p id="aiContextHint" class="ai-privacy">按所用模型的上下文窗口填写，例如 128000、400000 或 1000000，默认 128000。对话只在末尾追加、不改写已发送的内容，便于接口命中提示缓存。占用达到该百分比（默认 80%）时，由当前模型把较早的对话压缩为交接摘要，并保留用户近期的原始消息；压缩会额外调用一次模型，计入本次请求时限。勾选「先清理」时，会先把较早对话中的截图、画布数据与工具结果换成简短占位，省下足够空间就不再压缩；不勾选则只做压缩，对已发送内容的改动更少。占用优先按接口返回的用量计算，否则为本地估算。</p>
+          </div>
           <label for="aiMode">修改方式</label><select class="field" id="aiMode"><option value="tools" selected>工具调用 · 模型需支持 tools</option><option value="json">通用模式 · 结构化指令</option></select>
           <div class="ai-options"><label class="check"><input id="aiVision" type="checkbox" checked aria-describedby="aiVisionHint"> 模型支持图片输入</label><label class="check"><input id="aiStream" type="checkbox" checked> 流式回复</label></div>
           <p id="aiVisionHint" class="ai-privacy">启用后会发送当前画布截图，并在修改后让 AI 检查、修正。空白画布省略初始截图；指定元素时优先发送目标周边局部。每条消息最多尝试查看图片 4 次；工具模式可主动查看画布或参考图的指定区域。</p>
@@ -97,7 +105,7 @@
           <p id="aiSettingsStatus" class="ai-settings-status" role="status"></p>
         </div>
       </details>
-      <div class="ai-chat-toolbar"><span id="aiStatus" role="status">准备就绪</span><button class="ai-text-btn" id="aiClear">新对话</button></div>
+      <div class="ai-chat-toolbar"><span id="aiStatus" role="status">准备就绪</span><span id="aiContextUsage" class="ai-context-usage"></span><button class="ai-text-btn" id="aiClear">新对话</button></div>
       <div id="aiMessages" class="ai-messages" role="log" aria-label="对话记录" aria-live="polite">
         <div id="aiWelcome" class="ai-welcome"><div class="ai-spark">✦</div><h3>把想法变成图</h3><p>描述想画的流程，或告诉我如何调整当前画布。修改会直接显示，随时可以撤销。</p><button data-ai-prompt="画一个从输入、处理到输出的三步流程图，使用简洁的蓝色主题。">画一个三步流程图 ↗</button><button data-ai-prompt="优化当前流程图的布局，让节点对齐、间距统一，并改善配色。">整理布局和配色 ↗</button></div>
       </div>
@@ -108,7 +116,7 @@
         <div id="aiAttachments" class="ai-attachments"></div>
         <textarea id="aiPrompt" placeholder="描述你的想法，AI 会直接修改画布…" rows="3" aria-label="发送给 AI 的消息" maxlength="20000"></textarea>
         <div class="ai-composer-actions"><button type="button" class="btn icon" id="aiAttach" title="请先启用模型支持图片输入" aria-label="添加图片" disabled>＋</button><span id="aiInputHint">Enter 发送 · Shift+Enter 换行</span><button type="button" class="btn" id="aiStop" hidden>停止</button><button class="btn primary" id="aiSend" type="submit" aria-label="发送消息">发送 ↑</button></div>
-        <p class="ai-footnote">AI 的每批修改均可用顶部「撤销」恢复 · <span id="appVersion" title="前端资源版本">20261128.5</span></p>
+        <p class="ai-footnote">AI 的每批修改均可用顶部「撤销」恢复 · <span id="appVersion" title="前端资源版本">20261130.3</span></p>
       </form>
       <input id="aiImageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
     </aside>
@@ -128,8 +136,8 @@
 <script src="assets/vendor/flowsketch-pptx.js?v=20261126.1"></script>
 <script src="assets/js/image-editor.js?v=20261012.1"></script>
 <script src="assets/js/image-controls.js?v=20261012.1"></script>
-<script src="assets/js/ai-engine.js?v=20261013.2"></script>
-<script src="assets/js/ai-client.js?v=20261128.3"></script>
+<script src="assets/js/ai-engine.js?v=20261130.2"></script>
+<script src="assets/js/ai-client.js?v=20261130.1"></script>
 <script>
 (()=>{'use strict';
   const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)], uid=()=>Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4);
@@ -621,21 +629,22 @@
       endAIPreview();assertAIEditable();
       if(interaction||canvas.querySelector('[contenteditable="true"]')||$('#modal').classList.contains('show'))throw new Error('请先结束画布编辑或关闭文件、图片、公式与 JSON 窗口，再重试。');
       if(!expected||aiFingerprint()!==expected)throw new Error('等待 AI 时当前文件或画布已变化，本次修改未应用。请根据当前画布重新发送。');
+      const before=window.FlowSketchAIEngine.describe(project);
       const candidate=window.FlowSketchAIEngine.apply(project,operations,resources.assetMap||{}),previous=project,previousSelection=selection.slice();
       try{project=candidate;normalize();normalizeExtra();selection=[];syncUI();render();}
       catch(error){project=previous;selection=previousSelection;syncUI();render();throw error;}
-      commit();return window.FlowSketchAIEngine.describe(project);
+      commit();return window.FlowSketchAIEngine.changes(before,window.FlowSketchAIEngine.describe(project));
     },
     fingerprint:aiFingerprint,fit:fitCanvas
   };
 })();
 </script>
 <script src="assets/js/canvas-capture.js?v=20261029.3"></script>
-<script src="assets/js/ai-prompts.js?v=20261029.3"></script>
+<script src="assets/js/ai-prompts.js?v=20261130.2"></script>
 <script src="assets/js/ai-preview.js?v=20261029.3"></script>
 <script src="assets/js/ai-relay-help.js?v=20261128.1"></script>
 <script src="assets/js/ai-stream.js?v=20261128.1"></script>
 <script src="assets/js/ai-markdown.js?v=20261128.4"></script>
-<script src="assets/js/ai.js?v=20261128.4"></script>
+<script src="assets/js/ai.js?v=20261130.3"></script>
 </body>
 </html>
