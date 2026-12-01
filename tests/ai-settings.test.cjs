@@ -60,6 +60,7 @@ function harness(saved, complete = async () => ({ content: '完成' }), apply = 
     setInterval: (callback, delay) => {const interval={callback,delay};intervals.push(interval);return interval;},
     clearInterval: interval => clearedIntervals.push(interval),
     window: {
+      ...(options.models !== undefined ? { FlowSketchNormalModels: options.models } : {}),
       FlowSketchEditor: { showDialog: (...args) => { dialogs.push({ args, closed: false }); }, closeDialog: () => { const open = dialogs.findLast(d => !d.closed); if (open) open.closed = true; }, preview: (...args) => { previews.push(args); return options.preview ? options.preview(...args) : true; }, endPreview: () => { endPreviews++; }, openRelayHelp: () => options.openRelayHelp?.(), readonly: false, assertEditable() {}, fingerprint: () => options.fingerprint?.()??'same', snapshot: () => options.snapshot?.()??({}), apply: (...args) => {applications.push(args);return apply(...args);}, capture: (...args) => {captures.push(args);return options.capture?options.capture(...args):Promise.reject(Error('capture unavailable'));}, fit() {} },
       FlowSketchAIEngine: { describe: snapshot => snapshot },
       FlowSketchAIStream: require('../assets/js/ai-stream.js'),
@@ -280,11 +281,13 @@ test('history is append-only: system prompt and every earlier request stay a byt
 test('the prompt cache key is stable for a shared prefix: across conversations, per mode and image setting', async () => {
   const h = harness(configured);
   await h.send('a');await h.send('b');
-  assert.equal(h.calls[0].cacheKey, 'flowsketch-v1-json-text');assert.equal(h.calls[1].cacheKey, h.calls[0].cacheKey);
+  assert.equal(h.calls[0].cacheKey, 'flowsketch-v1-chat-json-text');assert.equal(h.calls[1].cacheKey, h.calls[0].cacheKey);
   h.get('aiClear').onclick();await h.send('c');
   assert.equal(h.calls[2].cacheKey, h.calls[0].cacheKey);
   h.get('aiMode').value = 'tools';h.get('aiMode').emit('input');await h.send('d');
-  assert.equal(h.calls[3].cacheKey, 'flowsketch-v1-tools-text');
+  assert.equal(h.calls[3].cacheKey, 'flowsketch-v1-chat-tools-text');
+  h.get('aiProtocol').value = 'responses';h.get('aiProtocol').emit('input');await h.send('e');
+  assert.equal(h.calls[4].cacheKey, 'flowsketch-v1-responses-tools-text', 'another protocol is another prefix');
 });
 const compactions = h => h.calls.filter(call => call.toolChoice === 'none');
 test('reaching the threshold continues the cached conversation for a handoff summary, then replaces earlier turns', async () => {
@@ -1098,4 +1101,155 @@ test('a direct 403 while chatting suggests the local relay and offers a button t
   findButton(h, '尝试本地转发（中转）').onclick();
   assert.equal(opened, 1);assert.equal(h.get('aiConnection').value, 'local');
   assert.ok(findButton(h, '重新发送这条消息'), 'the message can still be resent');
+});
+
+const normalModels = require('../normal_models.js');
+const presetFile = JSON.stringify(normalModels);
+const presetFetch = (text = presetFile, ok = true) => ok ? JSON.parse(text) : undefined;
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const optionTexts = h => h.get('aiModelPreset').children.map(option => option.textContent);
+
+test('normal_models.js lists the common models with their documented parameters', () => {
+  const data = JSON.parse(presetFile);
+  assert.deepEqual(data.models.map(m => m.id), ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna', 'deepseek-flash']);
+  for (const m of data.models) {
+    assert.equal(typeof m.name, 'string');assert.ok(Number.isInteger(m.contextTokens));
+    assert.equal(typeof m.toolCalls, 'boolean');assert.equal(typeof m.vision, 'boolean');assert.ok(['chat', 'responses'].includes(m.protocol));
+    assert.equal(typeof m.reasoningEffort, 'string');
+  }
+  const gpt = data.models.filter(m => m.provider === 'OpenAI');
+  assert.ok(gpt.every(m => m.protocol === 'responses'), 'GPT-6 tool calling needs Responses');
+  assert.ok(gpt.every(m => m.contextTokens === 272000 && m.maxContextTokens === 1050000), 'default context is the tier without long-context pricing');
+  assert.deepEqual(Object.fromEntries(gpt.map(m => [m.id, m.reasoningEfforts.join('/')])), {
+    'gpt-6.2-astra': 'low/medium/high/xhigh/max/ultra', 'gpt-6.2-sol': 'low/medium/high/xhigh/max/ultra',
+    'gpt-6.1-terra': 'low/medium/high/xhigh/max/ultra', 'gpt-6-luna': 'low/medium/high/xhigh/max' });
+  const deepseek = data.models.at(-1);
+  assert.deepEqual([deepseek.protocol, deepseek.contextTokens, deepseek.reasoningEffort, deepseek.reasoningEfforts], ['chat', 1048576, 'high', ['low', 'high', 'max']]);
+});
+
+test('picking a common model applies it as a template; edits are flagged and can be restored', async () => {
+  const h = harness(configured, undefined, undefined, undefined, { models: presetFetch() });
+  await settle();
+  assert.deepEqual(optionTexts(h), ['自定义', 'GPT-6.2 Astra · OpenAI', 'GPT-6.2 Sol · OpenAI', 'GPT-6.1 Terra · OpenAI', 'GPT-6 Luna · OpenAI', 'DeepSeek V4.1 Flash · DeepSeek']);
+  assert.equal(h.get('aiModelPreset').value, '', 'an unknown model name is custom');
+  assert.match(h.get('aiModelPresetInfo').children.join('') || h.get('aiModelPresetInfo').textContent, /自定义/);
+  h.get('aiModelPreset').value = 'gpt-6.2-sol';h.get('aiModelPreset').emit('change');
+  assert.equal(h.get('aiModel').value, 'gpt-6.2-sol');assert.equal(h.get('aiContextTokens').value, '272000');
+  assert.equal(h.get('aiProtocol').value, 'responses');assert.equal(h.get('aiMode').value, 'tools');
+  assert.equal(h.get('aiVision').checked, true);assert.equal(h.get('aiReasoning').value, 'medium');
+  const saved = JSON.parse(h.stored.get(storageKey));
+  assert.deepEqual([saved.model, saved.protocol, saved.mode, saved.vision, saved.reasoningEffort, saved.contextTokens, saved.modelPreset], ['gpt-6.2-sol', 'responses', 'tools', true, 'medium', 272000, 'gpt-6.2-sol']);
+  assert.match(h.get('aiModelPresetInfo').children[0], /上下文 272k（最大 1\.05M） · 工具调用支持 · 图片支持 · 默认思考 medium（可选 low \/ medium \/ high \/ xhigh \/ max \/ ultra） · Responses API/);
+  assert.match(h.get('aiModelBadge').textContent, /gpt-6\.2-sol · 文字 \+ 图片 · 思考 medium · Responses/);
+  // Use the template, then customize: a different effort and context.
+  h.get('aiReasoning').value = 'high';h.get('aiReasoning').emit('input');
+  h.get('aiContextTokens').value = '400000';h.get('aiContextTokens').emit('input');
+  assert.equal(h.get('aiModelPreset').value, 'gpt-6.2-sol');
+  assert.ok(optionTexts(h).includes('GPT-6.2 Sol · OpenAI（已修改）'));
+  const info = h.get('aiModelPresetInfo').children;
+  assert.match(info[1].textContent, /已基于此模板修改：上下文大小、思考强度/);
+  await h.send('画图');
+  assert.equal(h.calls[0].config.protocol, 'responses');assert.equal(h.calls[0].config.reasoningEffort, 'high');assert.equal(h.calls[0].config.contextTokens, 400000);
+  info[2].onclick();
+  assert.equal(h.get('aiReasoning').value, 'medium');assert.equal(h.get('aiContextTokens').value, '272000');
+  assert.ok(!optionTexts(h).some(text => text.includes('已修改')));
+  // A renamed model stays "based on" the template; choosing 自定义 detaches it even with a matching name.
+  h.get('aiModel').value = 'gpt-6.2-sol-2026-11-01';h.get('aiModel').emit('input');
+  assert.equal(h.get('aiModelPreset').value, 'gpt-6.2-sol');assert.match(h.get('aiModelPresetInfo').children[1].textContent, /模型名/);
+  h.get('aiModel').value = 'gpt-6.2-sol';h.get('aiModel').emit('input');
+  h.get('aiModelPreset').value = '';h.get('aiModelPreset').emit('change');
+  assert.equal(h.get('aiModelPreset').value, '');assert.equal(JSON.parse(h.stored.get(storageKey)).modelPreset, 'custom');
+  assert.equal(h.get('aiModel').value, 'gpt-6.2-sol', 'custom keeps the current values');
+});
+
+test('older settings match a preset by model name; invalid entries and an unreadable list fall back to custom', async () => {
+  const matched = harness({ ...configured, model: 'deepseek-flash' }, undefined, undefined, undefined, { models: presetFetch() });
+  await settle();
+  assert.equal(matched.get('aiModelPreset').value, 'deepseek-flash');
+  assert.match(matched.get('aiModelPresetInfo').children[1].textContent, /上下文大小、修改方式、图片输入、思考强度/, 'the saved values differ from the template');
+  const broken = JSON.stringify({ models: [{ id: 'ok-model', name: 'OK', protocol: 'chat', contextTokens: 8000, toolCalls: false, vision: false, reasoningEffort: '' }, { id: 'bad model', name: 'x', protocol: 'chat', contextTokens: 8000, toolCalls: true, vision: true, reasoningEffort: '' }, { id: 'bad2', name: 'y', protocol: 'grpc', contextTokens: 8000, toolCalls: true, vision: true, reasoningEffort: '' }, { id: 'ok-model', name: 'dup', protocol: 'chat', contextTokens: 8000, toolCalls: true, vision: true, reasoningEffort: '' }] });
+  const filtered = harness(configured, undefined, undefined, undefined, { models: presetFetch(broken) });
+  await settle();
+  assert.deepEqual(optionTexts(filtered), ['自定义', 'OK']);
+  filtered.get('aiModelPreset').value = 'ok-model';filtered.get('aiModelPreset').emit('change');
+  assert.equal(filtered.get('aiMode').value, 'json', 'no tool calls: the template uses the 通用 mode');assert.equal(filtered.get('aiVision').checked, false);assert.equal(filtered.get('aiReasoning').value, '');
+  const missing = harness(configured, undefined, undefined, undefined, { models: presetFetch('{}', false) });
+  await settle();
+  assert.equal(missing.get('aiModelPreset').disabled, true);assert.match(missing.get('aiModelPresetInfo').textContent, /未能载入 normal_models\.js/);
+  const absent = harness(configured);
+  await settle();
+  assert.match(absent.get('aiModelPresetInfo').textContent, /未能载入/);
+});
+
+test('protocol is a saved setting and pruning never leaks bookkeeping fields into requests', async () => {
+  assert.equal(harness().get('aiProtocol').value, 'chat');
+  assert.equal(harness({ ...configured, protocol: 'responses' }).get('aiProtocol').value, 'responses');
+  assert.equal(harness({ ...configured, protocol: 'grpc' }).get('aiProtocol').value, 'chat');
+  let calls = 0;
+  const huge = 'z'.repeat(24000);
+  const h = harness({ ...configured, mode: 'tools', contextTokens: 20000, compressPercent: 50, prune: true, protocol: 'responses' }, async () => {
+    const reply = ++calls === 1 ? { content: '', tool_calls: [{ id: 'call-1', function: { name: 'edit_canvas', arguments: JSON.stringify({ operations: [], note: huge }) } }] } : { content: '完成' };
+    if (calls === 1) {
+      Object.defineProperty(reply, 'responsesOutput', { value: [{ type: 'reasoning', id: 'rs', summary: [], encrypted_content: 'ENC' }], configurable: true });
+      Object.defineProperty(reply, 'reasoningContent', { value: 'z'.repeat(4000), configurable: true });
+    }
+    return reply;
+  }, () => ({ big: huge }));
+  await h.send('first');await h.send('second');await h.send('third');
+  assert.match(h.notices(), /已清理较早 1 轮对话/);
+  const firstReply = h.calls.at(-1).messages.find(message => message.tool_calls);
+  assert.equal(firstReply.responsesOutput, undefined, 'a pruned reply is no longer replayed from raw Responses items');
+  assert.equal(firstReply.reasoningContent, '（较早的思考内容已省略）');
+  assert.ok(h.calls.every(call => call.messages.every(message => !Object.keys(message).includes('pruned'))));
+});
+
+const protocolKey = 'flowsketch-ai-protocol-notice-v1';
+test('older GPT-6.2 settings on Chat Completions with tools get a one-time hint to switch to Responses', async () => {
+  const old = { ...configured, model: 'gpt-6.2-sol', mode: 'tools', contextTokens: 128000 };
+  const h = harness(old, undefined, undefined, undefined, { models: presetFetch() });
+  assert.equal(h.get('aiProtocolNotice').hidden, false, 'the script-loaded model list is available immediately');
+  assert.equal(h.get('aiProtocolNoticeTitle').textContent, '「GPT-6.2 Sol」调用工具需要 Responses API');
+  assert.match(h.get('aiProtocolNoticeText').textContent, /Chat Completions 下不支持工具调用/);
+  assert.equal(h.get('aiProtocolEffort').hidden, true);
+  assert.equal(h.get('aiBtn').classList.contains('ai-notice'), true);
+  assert.equal(h.get('aiProtocol').value, 'chat', 'nothing changes until the user chooses');
+  h.get('aiProtocolSwitch').onclick();
+  assert.equal(h.get('aiProtocolNotice').hidden, true);assert.equal(h.get('aiBtn').classList.contains('ai-notice'), false);
+  const saved = JSON.parse(h.stored.get(storageKey));
+  assert.deepEqual([saved.protocol, saved.mode, saved.model], ['responses', 'tools', 'gpt-6.2-sol']);
+  assert.deepEqual(JSON.parse(h.stored.get(protocolKey)), ['gpt-6.2-sol']);
+  // Shown once per model: switching back by hand later does not bring it back.
+  h.get('aiProtocol').value = 'chat';h.get('aiProtocol').emit('input');
+  assert.equal(h.get('aiProtocolNotice').hidden, true);
+  const reloaded = harness(old, undefined, undefined, undefined, { models: presetFetch(), storage: [[protocolKey, h.stored.get(protocolKey)]] });
+  await settle();
+  assert.equal(reloaded.get('aiProtocolNotice').hidden, true);
+});
+
+test('the hint offers the 通用 mode or dismissal, and covers Luna only when its effort is not none', async () => {
+  const json = harness({ ...configured, model: 'gpt-6.1-terra', mode: 'tools' }, undefined, undefined, undefined, { models: presetFetch() });
+  await settle();
+  json.get('aiProtocolJson').onclick();
+  assert.equal(json.get('aiMode').value, 'json');assert.equal(JSON.parse(json.stored.get(storageKey)).protocol, 'chat');
+  assert.equal(json.get('aiProtocolNotice').hidden, true);
+  const dismissed = harness({ ...configured, model: 'gpt-6.2-astra', mode: 'tools' }, undefined, undefined, undefined, { models: presetFetch() });
+  await settle();
+  dismissed.get('aiProtocolDismiss').onclick();
+  assert.equal(dismissed.get('aiProtocolNotice').hidden, true);assert.equal(dismissed.get('aiMode').value, 'tools');
+  assert.deepEqual(JSON.parse(dismissed.stored.get(protocolKey)), ['gpt-6.2-astra']);
+  const luna = harness({ ...configured, model: 'gpt-6-luna', mode: 'tools', reasoningEffort: 'medium' }, undefined, undefined, undefined, { models: presetFetch() });
+  await settle();
+  assert.equal(luna.get('aiProtocolNotice').hidden, false);
+  assert.match(luna.get('aiProtocolNoticeText').textContent, /只有思考强度为 none 时才能调用工具/);
+  assert.equal(luna.get('aiProtocolEffort').hidden, false);assert.equal(luna.get('aiProtocolEffort').textContent, '思考强度改为 none');
+  luna.get('aiProtocolEffort').onclick();
+  assert.equal(luna.get('aiReasoning').value, 'none');assert.equal(luna.get('aiProtocolNotice').hidden, true);
+  for (const settings of [{ model: 'gpt-6-luna', mode: 'tools', reasoningEffort: 'none' }, { model: 'gpt-6.2-sol', mode: 'json' }, { model: 'gpt-6.2-sol', mode: 'tools', protocol: 'responses' }, { model: 'deepseek-flash', mode: 'tools' }, { model: 'my-model', mode: 'tools' }]) {
+    const h = harness({ ...configured, ...settings }, undefined, undefined, undefined, { models: presetFetch() });
+    await settle();
+    assert.equal(h.get('aiProtocolNotice').hidden, true, JSON.stringify(settings));
+  }
+  const unreadable = harness({ ...configured, model: 'gpt-6.2-sol', mode: 'tools', contextTokens: 128000 });
+  await settle();
+  assert.equal(unreadable.get('aiProtocolNotice').hidden, true, 'no model list: no guess');
 });
