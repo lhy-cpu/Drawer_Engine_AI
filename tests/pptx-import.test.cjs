@@ -275,8 +275,8 @@ test('generic connectors, groups, pictures, tables, math boxes and unsupported f
   files['ppt/slides/slide1.xml']=fflate.strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld ${P}><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="F0F0F0"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${tree}</p:spTree></p:cSld></p:sld>`);
   files['ppt/slides/_rels/slide1.xml.rels']=fflate.strToU8(fflate.strFromU8(base['ppt/slides/_rels/slide1.xml.rels']).replace('</Relationships>','<Relationship Id="rIdPic" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/photo.png"/><Relationship Id="rIdEmf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/old.emf"/></Relationships>'));
   files['ppt/media/photo.png']=new Uint8Array(png(1,2,3));files['ppt/media/old.emf']=new Uint8Array([1,2,3]);
-  const result=importBytes(fflate.zipSync(files)),[a,b,link,g1,g2,picture,legacy,cell1,cell2,math,hidden]=result.project.elements;
-  assert.equal(result.project.elements.length,11);assert.deepEqual(result.report,{approximated:1,skipped:1});
+  const result=importBytes(fflate.zipSync(files)),[a,b,link,g1,g2,picture,legacy,cell1,cell2,chart,math,hidden]=result.project.elements;
+  assert.equal(result.project.elements.length,12);assert.deepEqual(result.report,{approximated:1,skipped:0,placeholders:1});
   assert.equal(result.project.canvas.bg,'#f0f0f0');
   assert.deepEqual([a.type,a.fill,a.stroke,a.strokeWidth,a.x,a.y,a.w,a.h],['basicShape','#1b2480','#112233',2,100,100,200,100]);
   assert.deepEqual([link.type,link.fromId,link.fromSide,link.toId,link.toSide,link.route,link.stroke,link.strokeWidth,link.arrowEndStyle,link.arrowStartStyle],['connector',a.id,'right',b.id,'left','straight','#ff0000',3,'triangle','none']);
@@ -286,9 +286,63 @@ test('generic connectors, groups, pictures, tables, math boxes and unsupported f
   assert.equal(picture.type,'image');assert.equal(picture.src,'data:image/png;base64,'+png(1,2,3).toString('base64'));assert.equal(picture.flipX,true);
   assert.ok(Math.abs(picture.crop.x-.1)<1e-9&&Math.abs(picture.crop.y-.2)<1e-9&&Math.abs(picture.crop.w-.6)<1e-9&&Math.abs(picture.crop.h-.8)<1e-9);
   assert.equal(legacy.type,'basicShape');assert.match(legacy.text,/EMF/);
-  assert.deepEqual([cell1.text,cell1.fill,cell2.text,cell2.x],['甲','#eeeeee','乙',200]);
+  assert.deepEqual([cell1.text,cell1.fill,cell2.text,cell2.x],['甲','#eeeeee','乙',200]);assert.equal(cell1.groupId,cell2.groupId,'table cells form one group');
+  assert.deepEqual([chart.dash,chart.text.split('\n')[0]],[true,'图表'],'charts become a dashed placeholder');
   assert.deepEqual([math.type,math.latex,math.displayMode],['formula','e^{x}',true]);
   assert.equal(hidden.visible,false);
+});
+
+test('all 74 built-in table styles match the cell fills and text colours PowerPoint renders',()=>{
+  const measured=require('./fixtures/powerpoint-table-styles.json'),deck=importer.inspect(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-table-styles.pptx')));
+  const pos={whole:[2,1],band1:[1,1],firstRow:[0,1],lastRow:[4,1],firstCol:[2,0],lastCol:[2,3],corner:[4,0]},W=measured.W/9525,H=measured.H/9525;
+  const flatten=fill=>{if(fill==='transparent')return'ffffff';if(fill.length===9){const a=parseInt(fill.slice(7),16)/255;return[1,3,5].map(i=>Math.round(parseInt(fill.slice(i,i+2),16)*a+255*(1-a)).toString(16).padStart(2,'0')).join('')}return fill.slice(1)};
+  let checked=0;
+  for(let slide=0;slide<deck.slides.length;slide++){
+    const cells=importer.importSlide(deck,slide,{name:'styles'}).project.elements.filter(e=>e.w>30&&e.h>30);
+    for(const t of measured.slides.filter(t=>t.slide===slide))for(const [part,[r,c]] of Object.entries(pos)){
+      const cx=t.x/9525+(c+.5)*W,cy=t.y/9525+(r+.5)*H,cell=cells.find(e=>Math.abs(e.x+e.w/2-cx)<2&&Math.abs(e.y+e.h/2-cy)<2),[fill,text]=measured.styles[t.id][part];
+      assert.ok(cell,t.id+' '+part);assert.equal(flatten(cell.fill),fill,`${t.id} ${part} fill`);if(text)assert.equal(cell.textColor,'#'+text,`${t.id} ${part} text`);checked++;
+    }
+  }
+  assert.equal(checked,74*7);
+});
+
+test('tables keep merged cells, bold header text and border lines in one group; SmartArt imports from its drawing cache',()=>{
+  const {project}=importBytes(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-tables.pptx'))),header=project.elements.find(e=>e.text==='项目');
+  assert.deepEqual([header.fill,header.textColor,header.fontWeight],['#5965dc','#ffffff',700]);
+  const group=project.groups.find(g=>g.memberIds.includes(header.id)),members=project.elements.filter(e=>e.groupId===group.id);
+  const thick=members.filter(e=>!e.text&&e.fill==='#ffffff'&&Math.abs(e.h-4)<.01&&e.w>500);assert.equal(thick.length,1,'Medium Style 2 draws a 3 pt white line under the header');assert.equal(Math.round(thick[0].y+2),Math.round(header.y+header.h));
+  assert.equal(project.groups.length,4,'one group per table');
+  const smart=importBytes(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-smartart.pptx'))).project;
+  assert.deepEqual(smart.elements.map(e=>[e.type,e.text]),[['basicShape','调研'],['basicShape','设计'],['basicShape','开发'],['basicShape','上线']]);
+  assert.deepEqual(smart.elements.map(e=>Math.round(e.x)),[100,376,653,929]);assert.equal(smart.groups.length,1);assert.equal(smart.groups[0].memberIds.length,4);
+});
+
+test('SVG originals are preferred, bitmaps inside EMF/WMF are recovered and charts become named placeholders',async()=>{
+  const base=fflate.unzipSync(await globalThis.FlowSketchPptx.generate({name:'Pictures',width:1280,height:720,items:[],media:[]})),files={...base};
+  files['docProps/app.xml']=fflate.strToU8(fflate.strFromU8(base['docProps/app.xml']).replace('<Application>FlowSketch</Application>','<Application>Microsoft Macintosh PowerPoint</Application>'));
+  const P='xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
+  const pic=(id,blip)=>`<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="P${id}"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill>${blip}<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="${id*952500}" y="0"/><a:ext cx="952500" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`;
+  const chart='<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="9" name="Chart"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="1905000"/><a:ext cx="3810000" cy="1905000"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rIdChart"/></a:graphicData></a:graphic></p:graphicFrame>';
+  const tree=[pic(1,'<a:blip r:embed="rIdPng"><a:extLst><a:ext uri="{96DAC541-7B7A-43D3-8B79-37D633B846F1}"><asvg:svgBlip xmlns:asvg="http://schemas.microsoft.com/office/drawing/2016/SVG/main" r:embed="rIdSvg"/></a:ext></a:extLst></a:blip>'),pic(2,'<a:blip r:embed="rIdEmf"/>'),pic(3,'<a:blip r:embed="rIdWmf"/>'),chart].join('');
+  files['ppt/slides/slide1.xml']=fflate.strToU8(`<?xml version="1.0" encoding="UTF-8"?><p:sld ${P}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${tree}</p:spTree></p:cSld></p:sld>`);
+  const R='http://schemas.openxmlformats.org/officeDocument/2006/relationships/';
+  files['ppt/slides/_rels/slide1.xml.rels']=fflate.strToU8(fflate.strFromU8(base['ppt/slides/_rels/slide1.xml.rels']).replace('</Relationships>',`<Relationship Id="rIdPng" Type="${R}image" Target="../media/a.png"/><Relationship Id="rIdSvg" Type="${R}image" Target="../media/a.svg"/><Relationship Id="rIdEmf" Type="${R}image" Target="../media/b.emf"/><Relationship Id="rIdWmf" Type="${R}image" Target="../media/c.wmf"/><Relationship Id="rIdChart" Type="${R}chart" Target="../charts/chart1.xml"/></Relationships>`));
+  const svg='<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>';
+  // 1x1 24-bit DIB: BITMAPINFOHEADER + one BGR pixel padded to 4 bytes
+  const bmi=Buffer.alloc(40);bmi.writeUInt32LE(40,0);bmi.writeInt32LE(1,4);bmi.writeInt32LE(1,8);bmi.writeUInt16LE(1,12);bmi.writeUInt16LE(24,14);const bits=Buffer.from([0x33,0x22,0x11,0]);
+  const emfHeader=Buffer.alloc(88);emfHeader.writeUInt32LE(1,0);emfHeader.writeUInt32LE(88,4);
+  const stretch=Buffer.alloc(80);stretch.writeUInt32LE(81,0);stretch.writeUInt32LE(80+40+4,4);stretch.writeUInt32LE(80,48);stretch.writeUInt32LE(40,52);stretch.writeUInt32LE(120,56);stretch.writeUInt32LE(4,60);
+  const eof=Buffer.alloc(20);eof.writeUInt32LE(14,0);eof.writeUInt32LE(20,4);
+  const wmfHeader=Buffer.alloc(18);wmfHeader.writeUInt16LE(1,0);wmfHeader.writeUInt16LE(9,2);
+  const wmfRecord=Buffer.alloc(6+22);wmfRecord.writeUInt32LE((28+44)/2,0);wmfRecord.writeUInt16LE(0x0f43,4);const wmfEnd=Buffer.from([3,0,0,0,0,0]);
+  Object.assign(files,{'ppt/media/a.png':new Uint8Array(png(1,1,1)),'ppt/media/a.svg':fflate.strToU8(svg),'ppt/media/b.emf':new Uint8Array(Buffer.concat([emfHeader,stretch,bmi,bits,eof])),'ppt/media/c.wmf':new Uint8Array(Buffer.concat([wmfHeader,wmfRecord,bmi,bits,wmfEnd])),
+    'ppt/charts/chart1.xml':fflate.strToU8('<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:chart><c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>季度收入</a:t></a:r></a:p></c:rich></c:tx></c:title><c:plotArea><c:barChart/></c:plotArea></c:chart></c:chartSpace>')});
+  const {project,report}=importBytes(fflate.zipSync(files)),[svgPic,emf,wmf,chartBox]=project.elements;
+  assert.equal(svgPic.src,'data:image/svg+xml;base64,'+Buffer.from(svg).toString('base64'));
+  for(const e of [emf,wmf]){assert.equal(e.type,'image');const bmp=Buffer.from(e.src.split(',')[1],'base64');assert.equal(e.src.slice(0,22),'data:image/bmp;base64,');assert.equal(bmp.toString('latin1',0,2),'BM');assert.deepEqual([...bmp.subarray(54,57)],[0x33,0x22,0x11])}
+  assert.equal(chartBox.text,'图表（条形图/柱形图）：季度收入\n未还原，请在 PowerPoint 中查看');assert.equal(chartBox.dash,true);
+  assert.deepEqual(report,{approximated:2,skipped:0,placeholders:1},'metafile bitmaps count as approximations, charts as placeholders');
 });
 
 test('multi-slide decks list every page and import only the chosen ones as separate files',async()=>{

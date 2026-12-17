@@ -7,7 +7,8 @@
     'http://schemas.openxmlformats.org/presentationml/2006/main':'p','http://purl.oclc.org/ooxml/presentationml/main':'p',
     'http://schemas.openxmlformats.org/officeDocument/2006/relationships':'r','http://purl.oclc.org/ooxml/officeDocument/relationships':'r',
     'http://schemas.openxmlformats.org/officeDocument/2006/math':'m','http://purl.oclc.org/ooxml/officeDocument/math':'m',
-    'http://schemas.microsoft.com/office/drawing/2010/main':'a14','http://schemas.openxmlformats.org/markup-compatibility/2006':'mc',
+    'http://schemas.microsoft.com/office/drawing/2010/main':'a14','http://schemas.microsoft.com/office/drawing/2008/diagram':'dsp','http://schemas.openxmlformats.org/drawingml/2006/diagram':'dgm',
+    'http://schemas.openxmlformats.org/drawingml/2006/chart':'c','http://schemas.microsoft.com/office/drawing/2016/SVG/main':'asvg','http://schemas.openxmlformats.org/markup-compatibility/2006':'mc',
     'http://schemas.openxmlformats.org/package/2006/relationships':'','http://schemas.openxmlformats.org/package/2006/content-types':'','http://schemas.openxmlformats.org/officeDocument/2006/extended-properties':'',
     'http://www.w3.org/XML/1998/namespace':'xml'
   };
@@ -225,7 +226,7 @@
     const level=clamp(num(kid(pick.p,'a:pPr')?.attrs.lvl,0),0,8)+1,localR=[own,kid(pick.p,'a:pPr'),...local.map(l=>kid(l,'a:lvl'+level+'pPr'))].filter(Boolean).map(x=>x===own?x:kid(x,'a:defRPr')).filter(Boolean),globalR=src.global.map(l=>kid(kid(l,'a:lvl'+level+'pPr'),'a:defRPr')).filter(Boolean);
     const text=lines.join('\n').replace(/\s+$/,m=>m.replace(/[^\n]/g,'')).replace(/\n+$/,'');
     const fontRef=kid(style,'a:fontRef'),solid=chain=>{const f=first(chain,r=>readFill(r,ctx));return f?.kind==='solid'?f.color:null};
-    const color=solid(localR)||(fontRef&&readColor(fontRef,ctx))||solid(globalR)||readColor({name:'a:schemeClr',attrs:{val:'tx1'},children:[]},ctx);
+    const color=solid(localR)||src.textColor||(fontRef&&readColor(fontRef,ctx))||solid(globalR)||readColor({name:'a:schemeClr',attrs:{val:'tx1'},children:[]},ctx);
     const refFont=fontRef?.attrs.idx==='major'?'+mj':fontRef?.attrs.idx==='minor'?'+mn':null;
     const face=tag=>themeFont(first(localR,r=>kid(r,tag)?.attrs.typeface||null)||(refFont&&refFont+(tag==='a:ea'?'-ea':'-lt'))||first(globalR,r=>kid(r,tag)?.attrs.typeface||null),ctx),major=src.kind==='title'?'+mj':'+mn';
     const latin=face('a:latin'),ea=face('a:ea'),themeLatin=themeFont(major+'-lt',ctx),themeEa=themeFont(major+'-ea',ctx);
@@ -235,7 +236,7 @@
     const bodyAttr=name=>first(bodyPrs,b=>b.attrs[name]??null),algn=first(pp,x=>x.attrs.algn??null)||'l';
     return{
       text,math,plain,hasRun:!!(firstText?.run||firstAny),
-      fontSize:(num(first(rChain,r=>r.attrs.sz??null),0)/100||18)*scale*(ctx.pxPerPt||PX_PER_PT),bold:on(first(rChain,r=>r.attrs.b??null)),italic:on(first(rChain,r=>r.attrs.i??null)),color,fontFamily:font||null,
+      fontSize:(num(first(rChain,r=>r.attrs.sz??null),0)/100||18)*scale*(ctx.pxPerPt||PX_PER_PT),bold:on(first(localR,r=>r.attrs.b??null)??(src.bold?'1':null)??first(globalR,r=>r.attrs.b??null)),italic:on(first(rChain,r=>r.attrs.i??null)),color,fontFamily:font||null,
       align:{l:'left',ctr:'center',r:'right',just:'left',dist:'center',thaiDist:'center',justLow:'left'}[algn]||'left',
       vAlign:{t:'top',ctr:'center',b:'bottom'}[bodyAttr('anchor')||'t']||'top',
       padding:num(bodyAttr('lIns'),91440)/EMU,
@@ -432,9 +433,43 @@
     if(v.fill.gradient){e.colorMode='gradient';e.gradientColors={...v.fill.gradient}}
   }
   function blipImage(ctx,blip){
+    const svg=(blip?.children.find(c=>c.name==='a:extLst')?.children||[]).map(e=>kid(e,'asvg:svgBlip')).find(Boolean),svgTarget=svg&&ctx.rels.get(svg.attrs['r:embed'])?.target,svgBytes=svgTarget&&ctx.pkg.read(svgTarget);
     const target=ctx.rels.get(blip?.attrs['r:embed'])?.target,bytes=target&&ctx.pkg.read(target),ext=String(target||'').split('.').pop().toLowerCase();
-    if(!bytes||!MIME[ext])return{error:target?ext.toUpperCase()||'未知格式':'缺少图片数据'};
-    return{bytes,src:'data:'+MIME[ext]+';base64,'+base64(bytes)};
+    if(svgBytes)return{bytes:bytes||svgBytes,src:'data:image/svg+xml;base64,'+base64(svgBytes)};
+    if(bytes&&MIME[ext])return{bytes,src:'data:'+MIME[ext]+';base64,'+base64(bytes)};
+    const dib=bytes&&['emf','emz','wmf','wmz'].includes(ext)&&metafileBitmap(bytes,ext);
+    if(dib)return{bytes,src:dib,approx:true};
+    return{error:target?ext.toUpperCase()||'未知格式':'缺少图片数据'};
+  }
+  // Pasted screenshots often arrive as EMF/WMF that merely wrap a bitmap; browsers cannot draw metafiles, but the bitmap can be lifted out.
+  function metafileBitmap(bytes,ext){
+    try{
+      if(ext.endsWith('z'))bytes=global.fflate.gunzipSync(bytes);
+      const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength),u32=o=>view.getUint32(o,true),u16=o=>view.getUint16(o,true);
+      let best=null;
+      if(ext.startsWith('emf')||ext==='emz'){
+        for(let o=0;o+8<=bytes.length;){
+          const type=u32(o),size=u32(o+4);if(size<8||o+size>bytes.length)break;
+          const at={81:48,80:48,77:84,76:84}[type];
+          if(at){const offBmi=u32(o+at),cbBmi=u32(o+at+4),offBits=u32(o+at+8),cbBits=u32(o+at+12);if(cbBmi&&cbBits&&(!best||cbBits>best.cbBits))best={bmi:bytes.subarray(o+offBmi,o+offBmi+cbBmi),bits:bytes.subarray(o+offBits,o+offBits+cbBits),cbBits}}
+          if(type===14)break;o+=size;
+        }
+      }else{
+        let o=u32(0)===0x9ac6cdd7?22:0;o+=u16(o+2)*2;
+        for(;o+6<=bytes.length;){
+          const words=u32(o),fn=u16(o+4);if(words<3||o+words*2>bytes.length)break;
+          const skip={0x0f43:22,0x0b41:20}[fn];
+          if(skip){const dib=o+6+skip,headerSize=u32(dib),bitCount=u16(dib+14),comp=u32(dib+16),used=u32(dib+32),palette=bitCount<=8?(used||1<<bitCount)*4:comp===3?12:0,bmiSize=headerSize+palette,end=o+words*2;if(end-dib-bmiSize>0&&(!best||end-dib>best.cbBits))best={bmi:bytes.subarray(dib,dib+bmiSize),bits:bytes.subarray(dib+bmiSize,end),cbBits:end-dib}}
+          if(fn===0)break;o+=words*2;
+        }
+      }
+      if(!best)return null;
+      const comp=new DataView(best.bmi.buffer,best.bmi.byteOffset).getUint32(16,true);
+      if(comp===4||comp===5)return'data:image/'+(comp===5?'png':'jpeg')+';base64,'+base64(best.bits);
+      const file=new Uint8Array(14+best.bmi.length+best.bits.length),fv=new DataView(file.buffer);
+      file[0]=66;file[1]=77;fv.setUint32(2,file.length,true);fv.setUint32(10,14+best.bmi.length,true);file.set(best.bmi,14);file.set(best.bits,14+best.bmi.length);
+      return'data:image/bmp;base64,'+base64(file);
+    }catch{return null}
   }
   function cropOf(blipFill){
     const r=kid(blipFill,'a:srcRect');if(!r)return null;
@@ -445,6 +480,7 @@
     const image=blipImage(ctx,kid(blipFill,'a:blip'));
     if(image.error){report.approximated++;return{...element(id,'basicShape',f),shapeKind:'rect',fill:'#f3f4f6',stroke:'#9ca3af',strokeWidth:1,dash:true,text:'图片（'+image.error+'）无法在浏览器中显示',fontSize:14,textColor:'#4b5563'}}
     const alpha=kid(kid(blipFill,'a:blip'),'a:alphaModFix');
+    if(image.approx)report.approximated++;
     return{...element(id,'image',f),opacity:alpha?clamp(pct(alpha.attrs.amt,100000)/100000,0,1):1,src:image.src,fit:'cover',crop:cropOf(blipFill),flipX:!!f.flipH,flipY:!!f.flipV,transparentColor:null,colorTolerance:24,text:''};
   }
   function nearestSide(target,p){
@@ -611,33 +647,117 @@
     if(!hasText&&t)e.text='';
     out.push(e);return out;
   }
+  // Built-in table styles are referenced by id only (PowerPoint never writes their definitions), so their look is encoded here:
+  // per family and "accent / no accent" variant, the fills and text colours of whole, band1, firstRow, lastRow, firstCol, lastCol
+  // and the borders top, firstRowBottom, insideH, lastRowTop, bottom, left, firstColRight, insideV, lastColLeft, right.
+  // X is the variant's accent (dk1 without one), X+1 the next accent, ~t/~s tint/shade and ~a alpha in percent, :1/:3 the width in points.
+  // The values were measured from PowerPoint's own rendering of all 74 styles.
+  const TABLE_STYLE_IDS=Object.fromEntries('2D5ABB26-0587-4C30-8999-92F81FD0307C=themed10 3C2FFA5D-87B4-456A-9821-1D502468CF0F=themed11 284E427A-3D55-4303-BF80-6455036E1DE7=themed12 69C7853C-536D-4A76-A0AE-DD22124D55A5=themed13 775DCB02-9BB8-47FD-8907-85C794F793BA=themed14 35758FB7-9AC5-4552-8A53-C91805E547FA=themed15 08FB837D-C827-4EFA-A057-4D05807E0F7C=themed16 5940675A-B579-460E-94D1-54222C63F5DA=themed20 D113A9D2-9D6B-4929-AA2D-F23B5EE8CBE7=themed21 18603FDC-E32A-4AB5-989C-0864C3EAD2B8=themed22 306799F8-075E-4A3A-A7F6-7FBC6576F1A4=themed23 E269D01E-BC32-4049-B463-5C60D7B0CCD2=themed24 327F97BB-C833-4FB7-BDE5-3F7075034690=themed25 638B1855-1B75-4FBE-930C-398BA8C253C6=themed26 9D7B26C5-4107-4FEC-AEDC-1716B250A1EF=light10 3B4B98B0-60AC-42C2-AFA5-B58CD77FA1E5=light11 0E3FDE45-AF77-4B5C-9715-49D594BDF05E=light12 C083E6E3-FA7D-4D7B-A595-EF9225AFEA82=light13 D27102A9-8310-4765-A935-A1911B00CA55=light14 5FD0F851-EC5A-4D38-B0AD-8093EC10F338=light15 68D230F3-CF80-4859-8CE7-A43EE81993B5=light16 7E9639D4-E3E2-4D34-9284-5A2195B3D0D7=light20 69012ECD-51FC-41F1-AA8D-1B2483CD663E=light21 72833802-FEF1-4C79-8D5D-14CF1EAF98D9=light22 F2DE63D5-997A-4646-A377-4702673A728D=light23 17292A2E-F333-43FB-9621-5CBBE7FDCDCB=light24 5A111915-BE36-4E01-A7E5-04B1672EAD32=light25 912C8C85-51F0-491E-9774-3900AFEF0FD7=light26 616DA210-FB5B-4158-B5E0-FEB733F419BA=light30 BC89EF96-8CEA-46FF-86C4-4CE0E7609802=light31 5DA37D80-6434-44D0-A028-1B22A696006F=light32 8799B23B-EC83-4686-B30A-512413B5E67A=light33 ED083AE6-46FA-4A59-8FB0-9F97EB10719F=light34 BDBED569-4797-4DF1-A0F4-6AAB3CD982D8=light35 E8B1032C-EA38-4F05-BA0D-38AFFFC7BED3=light36 793D81CF-94F2-401A-BA57-92F5A7B2D0C5=medium10 B301B821-A1FF-4177-AEE7-76D212191A09=medium11 9DCAF9ED-07DC-4A11-8D7F-57B35C25682E=medium12 1FECB4D8-DB02-4DC6-A0A2-4F2EBAE1DC90=medium13 1E171933-4619-4E11-9A3F-F7608DF75F80=medium14 FABFCF23-3B69-468F-B69F-88F6DE6A72F2=medium15 10A1B5D5-9B99-4C35-A422-299274C87663=medium16 073A0DAA-6AF3-43AB-8588-CEC1D06C72B9=medium20 5C22544A-7EE6-4342-B048-85BDC9FD1C3A=medium21 21E4AEA4-8DFA-4A89-87EB-49C32662AFE0=medium22 F5AB1C69-6EDB-4FF4-983F-18BD219EF322=medium23 00A15C55-8517-42AA-B614-E9B94910E393=medium24 7DF18680-E054-41AD-8BC1-D1AEF772440D=medium25 93296810-A885-4BE3-A3E7-6D5BEEA58F35=medium26 8EC20E35-A176-4012-BC5E-935CFFF8708E=medium30 6E25E649-3F16-4E02-A733-19D2CDBF48F0=medium31 85BE263C-DBD7-4A20-BB59-AAB30ACAA65A=medium32 EB344D84-9AFB-497E-A393-DC336BA19D2E=medium33 EB9631B5-78F2-41C9-869B-9F39066F8104=medium34 74C1A8A3-306A-4EB7-A6B1-4F7E0EB9C5D6=medium35 2A488322-F2BA-4B5B-9748-0D474271808F=medium36 D7AC3CCA-C797-4891-BE02-D94E43425B78=medium40 69CF1AB2-1976-4502-BF36-3FF5EA218861=medium41 8A107856-5554-42FB-B03E-39F5DBC370BA=medium42 0505E3EF-67EA-436B-97B2-0124C06EBD24=medium43 C4B1156A-380E-4F78-BDF5-A606A8083BF9=medium44 22838BEF-8BB2-4498-84A7-C5851F593DF1=medium45 16D9F66E-5EB9-4882-86FB-DCBF35E3C3E4=medium46 E8034E78-7F5D-4C2E-B375-FC64B27BC917=dark10 125E5076-3810-47DD-B79F-674D7AD40C01=dark11 37CE84F3-28C3-443E-9E96-99CF82512B78=dark12 D03447BB-5D67-496B-8E87-E561075AD55C=dark13 E929F9F4-4A8F-4326-A1B4-22849713DDAB=dark14 8FD4443E-F989-4FC4-A0C8-D5A2AF1F390B=dark15 AF606853-7671-496A-8E4F-DF71F8EC918B=dark16 5202B0CA-FC54-4496-8BCA-5EF66A818D29=dark20 0660B408-B3CF-4A94-85FC-2B1E0A45F4A2=dark21 91EBBBCC-DAD2-459C-BE2E-F6DE35CF9A28=dark23 46F890A9-2807-4EBB-B81D-B2AA78EC7F39=dark25'.split(' ').map(entry=>{const [id,style]=entry.split('=');return['{'+id+'}',[style.slice(0,-1),+style.slice(-1)]]}));
+  const TABLE_STYLES={'dark1:0':["X~t20 X~t40 X X~t60 X~t60 X~t60", "lt1 lt1 lt1 lt1 lt1 lt1", "- X:3 - lt1:3 - - X~t50:3 - X~t50:3 -"],'dark1:X':["X X~s60 dk1 X~s40 X~s60 X~s60", "lt1 lt1 lt1 lt1 lt1 lt1", "- lt1:3 - lt1:3 - - lt1:3 - lt1:3 -"],'dark2:0':["X~t20 X~t40 X - - -", "X X lt1 X X X", "- - - X:3 - - - - - -"],'dark2:X':["X~t20 X~t40 X+1 - - -", "dk1 dk1 lt1 dk1 dk1 dk1", "- - - dk1:3 - - - - - -"],'light1:0':["- X~a20 - - - -", "X X X X X X", "X:1 X:1 - X:1 X:1 - - - - -"],'light1:X':["- X~a20 - - - -", "dk1 dk1 dk1 dk1 dk1 dk1", "X:1 X:1 - X:1 X:1 - - - - -"],'light2:0':["- - X - - -", "X X lt1 X X X", "X~t50:1 X~t50:1 X:1 X:3 X:1 X:1 - - - X:1"],'light2:X':["- - X - - -", "dk1 dk1 lt1 dk1 dk1 dk1", "X~t50:1 X~t50:1 X:1 X:3 X:1 X:1 - - - X:1"],'light3:0':["- X~a20 - - - -", "X X X X X X", "X:1 X:3 X:1 X:3 X:1 X:1 X:1 X:1 X:1 X:1"],'light3:X':["- X~a20 - - - -", "dk1 dk1 dk1 dk1 dk1 dk1", "X:1 X:3 X:1 X:3 X:1 X:1 X:1 X:1 X:1 X:1"],'medium1:0':["- X~t20 X - - -", "X X lt1 X X X", "X:1 X:1 X:1 X:3 X:1 X:1 - - - X:1"],'medium1:X':["- X~t20 X - - -", "dk1 dk1 lt1 dk1 dk1 dk1", "X:1 X:1 X:1 X:3 X:1 X:1 - - - X:1"],'medium2:0':["X~t20 X~t40 X X X X", "X X lt1 lt1 lt1 lt1", "X~t50:1 lt1:3 lt1:1 lt1:3 X~t50:1 X~t50:1 lt1:1 lt1:1 lt1:1 X~t50:1"],'medium2:X':["X~t20 X~t40 X X X X", "dk1 dk1 lt1 lt1 lt1 lt1", "lt1:1 lt1:3 lt1:1 lt1:3 lt1:1 lt1:1 lt1:1 lt1:1 lt1:1 lt1:1"],'medium3:0':["- X~t20 X lt1 X X", "X X lt1 X lt1 lt1", "X~t50:1 X~t50:1 - X:3 X:3 - - - - -"],'medium3:X':["- dk1~t20 X lt1 X X", "dk1 dk1 lt1 dk1 lt1 lt1", "dk1:3 dk1:3 - dk1:3 dk1:3 - - - - -"],'medium4:0':["X~t20 X~t40 - - - -", "X X X X X X", "X:1 X:1 X:1 X:3 X:1 X:1 X:1 X:1 X:1 X:1"],'medium4:X':["X~t20 X~t40 - - - -", "dk1 dk1 dk1 dk1 dk1 dk1", "X:1 X:1 X:1 X:3 X:1 X:1 X:1 X:1 X:1 X:1"],'themed1:0':["- - - - - -", "X X X X X X", "- - - - - - - - - -"],'themed1:X':["X - - - - -", "dk1 dk1 lt1 dk1 dk1 dk1", "X~t50:1 lt1:3 - - lt1:1 X~t50:1 - - - X~t50:1"],'themed2:0':["- - - - - -", "X X X X X X", "X:1 X:1 X:1 X:1 X:1 X:1 X:1 X:1 X:1 X:1"],'themed2:X':["X lt1~a20 - - - -", "lt1 lt1 lt1 lt1 lt1 lt1", "X:1 lt1:3 - lt1:3 X:1 X:1 lt1:3 - lt1:3 X:1"]};
+  const TABLE_PARTS=['whole','band1','firstRow','lastRow','firstCol','lastCol'],TABLE_EDGES=['top','firstRowBottom','insideH','lastRowTop','bottom','left','firstColRight','insideV','lastColLeft','right'];
+  function builtinTableStyle(ctx,family,accent){
+    const rule=TABLE_STYLES[family+(accent?':X':':0')];if(!rule)return null;
+    const scheme=name=>readColor({name:'a:schemeClr',attrs:{val:name},children:[]},ctx),X=accent?scheme('accent'+accent):scheme('dk1');
+    const spec=v=>{if(v==='-')return null;const [base,mod]=v.split('~'),color=base==='X'?X:base==='X+1'?scheme('accent'+Math.min(6,accent+1)):scheme(base);if(!color)return null;if(!mod)return{color};const amount=+mod.slice(1)/100,kind=mod[0];return kind==='a'?{color,alpha:amount}:{color:{rgb:color.rgb.map(x=>Math.round(clamp(linearToSrgb(kind==='t'?srgbToLinear(x)*amount+(1-amount):srgbToLinear(x)*amount),0,255))),alpha:1}}};
+    const [fills,texts,edges]=rule.map(r=>r.split(' '));
+    return{fills:Object.fromEntries(TABLE_PARTS.map((p,i)=>[p,spec(fills[i])])),text:Object.fromEntries(TABLE_PARTS.map((p,i)=>[p,spec(texts[i])?.color||null])),bold:{firstRow:true,lastRow:true,firstCol:true,lastCol:true},
+      edges:Object.fromEntries(TABLE_EDGES.map((e,i)=>{const [c,w]=edges[i].split(':'),col=c==='-'?null:spec(c);return[e,col?{color:col.color,width:+w*12700/EMU}:null]}))};
+  }
+  // Custom styles defined in ppt/tableStyles.xml map onto the same structure.
+  function customTableStyle(ctx,def){
+    const part=name=>kid(def,'a:'+name),fill=p=>{const st=kid(part(p),'a:tcStyle'),f=readFill(kid(st,'a:fill'),ctx)||(kid(st,'a:fillRef')?{kind:'solid',color:readColor(kid(st,'a:fillRef'),ctx)}:null);return f?.kind==='solid'&&f.color?{color:f.color}:null};
+    const line=(p,side)=>{const b=kid(kid(kid(part(p),'a:tcStyle'),'a:tcBdr'),'a:'+side);if(!b)return undefined;const ln=kid(b,'a:ln'),l=ln?readLine(ln,ctx):kid(b,'a:lnRef')?{color:readColor(kid(b,'a:lnRef'),ctx),width:1}:null;return l&&l.color&&l.width>0?{color:l.color,width:l.width}:null};
+    const text=p=>{const t=kid(part(p),'a:tcTxStyle');return t?readColor(t,ctx)||(kid(t,'a:fontRef')?readColor(kid(t,'a:fontRef'),ctx):null):null};
+    const edge=(p,side,fallback)=>{const v=line(p,side);return v===undefined?fallback:v};
+    const whole={top:line('wholeTbl','top'),bottom:line('wholeTbl','bottom'),left:line('wholeTbl','left'),right:line('wholeTbl','right'),insideH:line('wholeTbl','insideH'),insideV:line('wholeTbl','insideV')};
+    return{fills:{whole:fill('wholeTbl'),band1:fill('band1H'),firstRow:fill('firstRow'),lastRow:fill('lastRow'),firstCol:fill('firstCol'),lastCol:fill('lastCol')},
+      text:{whole:text('wholeTbl'),band1:text('band1H'),firstRow:text('firstRow'),lastRow:text('lastRow'),firstCol:text('firstCol'),lastCol:text('lastCol')},
+      bold:Object.fromEntries(['firstRow','lastRow','firstCol','lastCol'].map(p=>[p,on(kid(part(p),'a:tcTxStyle')?.attrs.b)])),
+      edges:{top:whole.top??null,bottom:whole.bottom??null,left:whole.left??null,right:whole.right??null,insideH:whole.insideH??null,insideV:whole.insideV??null,firstRowBottom:edge('firstRow','bottom',whole.insideH??null),lastRowTop:edge('lastRow','top',whole.insideH??null),firstColRight:edge('firstCol','right',whole.insideV??null),lastColLeft:edge('lastCol','left',whole.insideV??null)}};
+  }
+  function tableStyle(ctx,tbl){
+    const id=textOf(dig(tbl,'a:tblPr','a:tableStyleId')).trim(),list=ctx.pkg.xml(ctx.pkg.relOfType(ctx.presPath||'ppt/presentation.xml','/tableStyles')||'ppt/tableStyles.xml'),styleId=id||list?.attrs.def||'';
+    if(!styleId)return null;
+    const custom=kids(list,'a:tblStyle').find(t=>t.attrs.styleId===styleId);if(custom)return customTableStyle(ctx,custom);
+    const builtin=TABLE_STYLE_IDS[styleId.toUpperCase()];return builtin?builtinTableStyle(ctx,...builtin):null;
+  }
   function convertFrame(entry,ctx,k,report,fresh){
     const n=entry.node,x=readXfrm(kid(n,'p:xfrm')),data=dig(n,'a:graphic','a:graphicData');
     if(!x){report.skipped++;return[]}
     const tbl=kid(data,'a:tbl');
-    if(tbl){
-      const cols=kids(kid(tbl,'a:tblGrid'),'a:gridCol').map(c=>num(c.attrs.w)),rows=kids(tbl,'a:tr'),heights=rows.map(r=>num(r.attrs.h)),out=[];
-      let styled=false;
-      rows.forEach((row,r)=>{let c=0;for(const tc of kids(row,'a:tc')){
-        const span=Math.max(1,num(tc.attrs.gridSpan,1)),rowSpan=Math.max(1,num(tc.attrs.rowSpan,1));
-        if(!on(tc.attrs.hMerge)&&!on(tc.attrs.vMerge)){
-          const cx=x.x+cols.slice(0,c).reduce((s,w)=>s+w,0),cy=x.y+heights.slice(0,r).reduce((s,h)=>s+h,0),w=cols.slice(c,c+span).reduce((s,v)=>s+v,0),h=heights.slice(r,r+rowSpan).reduce((s,v)=>s+v,0);
-          const f=pxFrame(mapFrame(entry.chain,{x:cx,y:cy,w,h,rot:0,flipH:false,flipV:false}),k),pr=kid(tc,'a:tcPr'),fill=readFill(pr,ctx),line=['a:lnT','a:lnL','a:lnB','a:lnR'].map(t=>kid(pr,t)).find(Boolean),lv=readLine(line,ctx);
-          if(!fill)styled=true;
-          const e={...element(fresh(),'basicShape',f),shapeKind:'rect'};
-          applyText(e,readText(kid(tc,'a:txBody'),ctx,null),k);
-          applyPaint(e,{fill:fill||{kind:'solid',color:{rgb:[255,255,255],alpha:1}},line:lv.color?lv:{width:1,color:{rgb:[191,197,210],alpha:1},dash:false},shadow:false},k);
-          e.padding=num(pr?.attrs.marL,91440)/EMU*k;e.vAlign={t:'top',ctr:'center',b:'bottom'}[pr?.attrs.anchor||'t']||'top';
-          out.push(e);
-        }
-        c+=span;
-      }});
-      if(styled)report.approximated++;
-      return out;
-    }
+    if(tbl)return convertTable(entry,ctx,k,report,fresh,x,tbl);
+    if(data?.attrs.uri?.endsWith('/diagram'))return convertDiagram(entry,ctx,k,report,fresh,x,data);
+    if(data?.attrs.uri?.endsWith('/chart'))return[chartPlaceholder(entry,ctx,k,report,fresh,x,data)];
     const pic=(function find(list){for(const c of expand(list)){if(c.name==='p:pic')return c;const inner=find(c.children);if(inner)return inner}return null})(data?.children||[]);
     if(pic)return[imageElement(fresh(),pxFrame(mapFrame(entry.chain,x),k),ctx,kid(pic,'p:blipFill'),report)];
     report.skipped++;return[];
+  }
+
+  // SmartArt: PowerPoint stores the laid-out shapes as a drawing cache next to the data model; those shapes import like any other.
+  const DSP_NAMES={'dsp:sp':'p:sp','dsp:spPr':'p:spPr','dsp:style':'p:style','dsp:txBody':'p:txBody','dsp:nvSpPr':'p:nvSpPr','dsp:cNvPr':'p:cNvPr','dsp:cNvSpPr':'p:cNvSpPr','dsp:grpSp':'p:grpSp','dsp:grpSpPr':'p:grpSpPr','dsp:nvGrpSpPr':'p:nvGrpSpPr','dsp:cNvGrpSpPr':'p:cNvGrpSpPr','dsp:spTree':'p:spTree'};
+  const fromDsp=n=>({...n,name:DSP_NAMES[n.name]||n.name,children:n.children.map(fromDsp)});
+  function convertDiagram(entry,ctx,k,report,fresh,x,data){
+    const ids=kid(data,'dgm:relIds'),dataPath=ctx.rels.get(ids?.attrs['r:dm'])?.target,model=dataPath&&ctx.pkg.xml(dataPath);
+    const ext=model&&(function find(n){if(n.name==='dsp:dataModelExt')return n;for(const c of n.children){const r=find(c);if(r)return r}return null})(model);
+    const drawingPath=ctx.rels.get(ext?.attrs.relId)?.target||[...ctx.rels.values()].find(r=>r.type.endsWith('/diagramDrawing'))?.target,drawing=drawingPath&&ctx.pkg.xml(drawingPath);
+    const tree=kid(drawing,'dsp:spTree');
+    if(!tree){
+      const texts=model?kids(kid(model,'dgm:ptLst'),'dgm:pt').filter(p=>!p.attrs.type||p.attrs.type==='node').map(p=>textOf(kid(p,'dgm:t')).trim()).filter(Boolean):[];
+      report.approximated++;return[{...element(fresh(),'basicShape',pxFrame(mapFrame(entry.chain,x),k)),shapeKind:'rect',fill:'#f8fafc',stroke:'#94a3b8',strokeWidth:1,dash:true,text:'SmartArt'+(texts.length?'：'+texts.join(' / '):''),fontSize:16,textColor:'#475569',tableGroup:true}];
+    }
+    const frame={x:x.x,y:x.y,w:x.w,h:x.h,rot:x.rot,flipH:x.flipH,flipV:x.flipV,chX:0,chY:0,chW:x.w,chH:x.h},partCtx={...ctx,rels:ctx.pkg.rels(drawingPath)},out=[],links=[];
+    for(const child of collect(fromDsp(tree),report)){
+      const sub={...child,chain:[...entry.chain,frame,...child.chain],ctx:partCtx};sub.frameEmu=entryFrame(sub,partCtx);
+      for(const e of convertGeneric(sub,ctx,k,report,fresh,links)){e.tableGroup=true;out.push(e)}
+    }
+    return out;
+  }
+  const CHART_KINDS={barChart:'条形图/柱形图',bar3DChart:'三维柱形图',lineChart:'折线图',line3DChart:'三维折线图',pieChart:'饼图',pie3DChart:'三维饼图',doughnutChart:'圆环图',areaChart:'面积图',area3DChart:'三维面积图',scatterChart:'散点图',bubbleChart:'气泡图',radarChart:'雷达图',stockChart:'股价图',surfaceChart:'曲面图',ofPieChart:'复合饼图'};
+  // Charts carry no picture fallback, so they become a dashed frame naming the chart.
+  function chartPlaceholder(entry,ctx,k,report,fresh,x,data){
+    const chart=ctx.pkg.xml(ctx.rels.get(kid(data,'c:chart')?.attrs['r:id'])?.target),plot=dig(chart,'c:chart','c:plotArea'),kind=plot?.children.map(c=>CHART_KINDS[c.name.replace(/^c:/,'')]).find(Boolean);
+    const titleNode=dig(chart,'c:chart','c:title','c:tx','c:rich'),title=titleNode?kids(titleNode,'a:p').map(textOf).join(' ').trim():'';
+    report.placeholders=(report.placeholders||0)+1;
+    return{...element(fresh(),'basicShape',pxFrame(mapFrame(entry.chain,x),k)),shapeKind:'rect',fill:'#f8fafc',stroke:'#94a3b8',strokeWidth:1,dash:true,text:'图表'+(kind?'（'+kind+'）':'')+(title?'：'+title:'')+'\n未还原，请在 PowerPoint 中查看',fontSize:16,textColor:'#475569'};
+  }
+  // Tables become one rectangle per (merged) cell plus thin rectangles for the borders, all in one group.
+  function convertTable(entry,ctx,k,report,fresh,x,tbl){
+    const pr=kid(tbl,'a:tblPr'),flag=name=>on(pr?.attrs[name]),style=tableStyle(ctx,tbl),cols=kids(kid(tbl,'a:tblGrid'),'a:gridCol').map(c=>num(c.attrs.w)),rows=kids(tbl,'a:tr'),heights=rows.map(r=>num(r.attrs.h));
+    if(!style&&textOf(dig(tbl,'a:tblPr','a:tableStyleId')).trim())report.approximated++;
+    const nr=rows.length,nc=cols.length,colX=[0],rowY=[0];cols.forEach(w=>colX.push(colX[colX.length-1]+w));heights.forEach(h=>rowY.push(rowY[rowY.length-1]+h));
+    const grid=rows.map(row=>{const cells=[];let c=0;for(const tc of kids(row,'a:tc')){cells[c]=tc;c+=Math.max(1,num(tc.attrs.gridSpan,1))}return cells});
+    const owner=Array.from({length:nr},()=>Array(nc).fill(null));
+    grid.forEach((cells,r)=>cells.forEach((tc,c)=>{if(!tc||on(tc.attrs.hMerge)||on(tc.attrs.vMerge))return;const span=Math.max(1,num(tc.attrs.gridSpan,1)),rowSpan=Math.max(1,num(tc.attrs.rowSpan,1));for(let i=r;i<Math.min(nr,r+rowSpan);i++)for(let j=c;j<Math.min(nc,c+span);j++)owner[i][j]={tc,r,c,span,rowSpan}}));
+    const partsFor=(r,c)=>{const p=['whole'],b1=flag('firstRow')?r-1:r,b2=flag('firstCol')?c-1:c;
+      if(flag('bandRow')&&b1>=0&&b1%2===0&&!(flag('lastRow')&&r===nr-1))p.push('band1');
+      if(flag('bandCol')&&b2>=0&&b2%2===0&&!(flag('lastCol')&&c===nc-1))p.push('band1');
+      if(flag('firstCol')&&c===0)p.push('firstCol');if(flag('lastCol')&&c===nc-1)p.push('lastCol');
+      if(flag('firstRow')&&r===0)p.push('firstRow');if(flag('lastRow')&&r===nr-1)p.push('lastRow');return p};
+    const frame=(x0,y0,w,h)=>pxFrame(mapFrame(entry.chain,{x:x.x+x0,y:x.y+y0,w,h,rot:0,flipH:false,flipV:false}),k),out=[];
+    for(let r=0;r<nr;r++)for(let c=0;c<nc;c++){
+      const o=owner[r][c];if(!o||o.r!==r||o.c!==c)continue;
+      const tcPr=kid(o.tc,'a:tcPr'),parts=partsFor(r,c),explicit=readFill(tcPr,ctx);let color=null;
+      if(explicit)color=explicit.kind==='solid'?explicit.color:null;
+      else for(const p of parts){const f=style?.fills[p];if(!f)continue;color=f.alpha!=null&&color?{rgb:f.color.rgb.map((v,i)=>Math.round(v*f.alpha+color.rgb[i]*(1-f.alpha))),alpha:1}:f.alpha!=null?{rgb:f.color.rgb,alpha:f.alpha}:f.color}
+      const textColor=parts.reduce((a,p)=>style?.text[p]||a,null),bold=parts.some(p=>style?.bold[p]);
+      const e={...element(fresh(),'basicShape',frame(colX[c],rowY[r],colX[c+o.span]-colX[c],rowY[r+o.rowSpan]-rowY[r])),shapeKind:'rect'};
+      const t=readText(kid(o.tc,'a:txBody'),ctx,null,{...textSources(ctx),textColor,bold});applyText(e,t,k);
+      // translucent band fills keep their alpha on the fill so the cell text stays opaque
+      Object.assign(e,{fill:color?css(color):'transparent',stroke:'transparent',strokeWidth:0,opacity:1});
+      e.padding=num(tcPr?.attrs.marL,91440)/EMU*k;e.vAlign={t:'top',ctr:'center',b:'bottom'}[tcPr?.attrs.anchor||'t']||'top';
+      out.push(e);
+    }
+    // borders: explicit cell lines win over the style's edge for that position
+    const cellLine=(r,c,tag)=>{const o=owner[r]?.[c];const ln=o&&kid(kid(o.tc,'a:tcPr'),tag);if(!ln)return undefined;const l=readLine(ln,ctx);return l.color&&l.width>0?{color:l.color,width:l.width}:null};
+    const styleEdge=name=>style?.edges[name]||null;
+    const hEdge=(k2,c)=>{if(k2>0&&k2<nr&&owner[k2-1][c]&&owner[k2-1][c]===owner[k2][c])return null;const own=cellLine(k2,c,'a:lnT')??cellLine(k2-1,c,'a:lnB');if(own!==undefined)return own;return styleEdge(k2===0?'top':k2===nr?'bottom':k2===1&&flag('firstRow')?'firstRowBottom':k2===nr-1&&flag('lastRow')?'lastRowTop':'insideH')};
+    const vEdge=(k2,r)=>{if(k2>0&&k2<nc&&owner[r][k2-1]&&owner[r][k2-1]===owner[r][k2])return null;const own=cellLine(r,k2,'a:lnL')??cellLine(r,k2-1,'a:lnR');if(own!==undefined)return own;return styleEdge(k2===0?'left':k2===nc?'right':k2===1&&flag('firstCol')?'firstColRight':k2===nc-1&&flag('lastCol')?'lastColLeft':'insideV')};
+    const same=(a,b)=>a&&b&&a.width===b.width&&hexOf(a.color)===hexOf(b.color)&&a.color.alpha===b.color.alpha;
+    const line=(fx0,fy0,w,h,l)=>({...element(fresh(),'basicShape',frame(fx0,fy0,w,h)),shapeKind:'rect',fill:css(l.color),text:''});
+    for(let k2=0;k2<=nr;k2++)for(let c=0;c<nc;){const l=hEdge(k2,c);let end=c+1;if(l)while(end<nc&&same(hEdge(k2,end),l))end++;if(l){const w=l.width*EMU;out.push(line(colX[c]-(c===0?w/2:0),rowY[k2]-w/2,colX[end]-colX[c]+(c===0?w/2:0)+(end===nc?w/2:0),w,l))}c=end}
+    for(let k2=0;k2<=nc;k2++)for(let r=0;r<nr;){const l=vEdge(k2,r);let end=r+1;if(l)while(end<nr&&same(vEdge(k2,end),l))end++;if(l){const w=l.width*EMU;out.push(line(colX[k2]-w/2,rowY[r],w,rowY[end]-rowY[r],l))}r=end}
+    out.forEach(e=>{e.tableGroup=true});
+    return out;
   }
 
   // ---- Restoring FlowSketch elements from their tags, keeping edits made in PowerPoint ----
@@ -708,7 +828,7 @@
     const pkg=openPackage(bytes),presPath=pkg.relOfType('','/officeDocument')||'ppt/presentation.xml',pres=pkg.xml(presPath);
     if(!pres||pres.name!=='p:presentation')throw Error('不是有效的 PPTX 文件');
     const size=kid(pres,'p:sldSz'),rels=pkg.rels(presPath),slides=kids(kid(pres,'p:sldIdLst'),'p:sldId').map(s=>rels.get(s.attrs['r:id'])?.target).filter(path=>path&&pkg.xml(path));
-    const app=pkg.xml(pkg.relOfType('','/extended-properties')||'docProps/app.xml'),deck={pkg,pres,cx:num(size?.attrs.cx,12192000),cy:num(size?.attrs.cy,6858000),slides,legacyFlowSketch:textOf(kid(app,'Application')).trim()==='FlowSketch'};
+    const app=pkg.xml(pkg.relOfType('','/extended-properties')||'docProps/app.xml'),deck={pkg,pres,presPath,cx:num(size?.attrs.cx,12192000),cy:num(size?.attrs.cy,6858000),slides,legacyFlowSketch:textOf(kid(app,'Application')).trim()==='FlowSketch'};
     deck.info=slides.map((path,index)=>{
       const ctx=slideContext(pkg,path,pres),meta=readTags(ctx,dig(ctx.slide,'p:cSld','p:custDataLst')).find(m=>m.role==='slide'),entries=collect(dig(ctx.slide,'p:cSld','p:spTree'),{skipped:0});
       let title='',heading='',count=0;
@@ -729,7 +849,7 @@
     }
   }
   function importSlide(deck,index,options={}){
-    const pkg=deck.pkg,ctx=slideContext(pkg,deck.slides[index],deck.pres),report={approximated:0,skipped:0};ctx.slideNumber=index+1;
+    const pkg=deck.pkg,ctx=slideContext(pkg,deck.slides[index],deck.pres),report={approximated:0,skipped:0};ctx.slideNumber=index+1;ctx.presPath=deck.presPath;
     const slideMeta=readTags(ctx,dig(ctx.slide,'p:cSld','p:custDataLst')).find(m=>m.role==='slide')||null,canvasMeta=slideMeta?.project?.canvas||null;
     // FlowSketch exports made before element tags existed wrote one point per canvas pixel.
     if(!slideMeta&&deck.legacyFlowSketch)ctx.pxPerPt=1;
@@ -749,7 +869,7 @@
       }else made=convertGeneric(entry,ctx,k,report,fresh,links);
       const shapeId=dig(nvOf(entry.node),'p:cNvPr')?.attrs.id;if(shapeId!=null&&made[0])byShape.set(shapeId,made[0]);
       const hidden=on(dig(nvOf(entry.node),'p:cNvPr')?.attrs.hidden);
-      for(const e of made){if(hidden)e.visible=false;elements.push(e);if(entry.groupKey&&e.type!=='connector')groupKeys.set(e,entry.groupKey)}
+      for(const e of made){if(hidden)e.visible=false;elements.push(e);const table=e.tableGroup;delete e.tableGroup;if((entry.groupKey||table)&&e.type!=='connector')groupKeys.set(e,entry.groupKey||'table-'+entries.indexOf(entry))}
     }
     bindLinks(links,byShape);
     for(const h of slideMeta?.hidden||[]){
