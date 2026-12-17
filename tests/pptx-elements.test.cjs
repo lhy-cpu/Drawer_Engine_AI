@@ -39,7 +39,8 @@ test('four-corner fills use clipped picture fills on native shapes with separate
   assert.equal(gradient.type,'shape');assert.ok(gradient.fillMediaKey);assert.equal(gradient.shadow,true);
   assert.equal(rasterized.length,1);assert.match(decodeURIComponent(rasterized[0].src),/<svg width="280" height="85" /);
   assert.ok(Object.keys(files).some(name=>/^ppt\/media\/gradient\d+\.png$/.test(name)));
-  assert.match(slide,/<a:blipFill rotWithShape="1"><a:blip r:embed="rId2"/);
+  const blip=slide.match(/<a:blipFill rotWithShape="1"><a:blip r:embed="(rId\d+)"/);assert.ok(blip);
+  assert.match(fflate.strFromU8(files['ppt/slides/_rels/slide1.xml.rels']),new RegExp(`Id="${blip[1]}" Type="[^"]+/image" Target="\\.\\./media/gradient\\d+\\.png"`));
   assert.match(slide,/<a:outerShdw blurRad="38100" dist="38100" dir="5400000"/);
   assert.match(slide,/<a:alpha val="18000"/);assert.match(slide,/<a:t>Gradient \+ shadow<\/a:t>/);
 });

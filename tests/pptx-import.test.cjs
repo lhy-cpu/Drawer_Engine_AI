@@ -1,0 +1,260 @@
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path'),zlib=require('node:zlib'),util=require('node:util');
+const fflate=require('../assets/vendor/fflate.min.js'),katex=require('../assets/vendor/katex.min.js'),paint=require('../assets/js/connector-paint.js'),mathExport=require('../assets/js/pptx-math.js');
+globalThis.fflate=fflate;globalThis.katex=katex;
+const importer=require('../assets/js/pptx-import.js'),fixtures=require('./fixtures/pptx-projects.cjs');
+const html=fs.readFileSync(path.join(__dirname,'../index.html'),'utf8');
+const exporterContext={window:{fflate},Uint8Array};vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../assets/vendor/flowsketch-pptx.js'),'utf8'),exporterContext);
+globalThis.FlowSketchPptx=exporterContext.window.FlowSketchPptx;
+
+function png(r,g,b){
+  const crc=buf=>{let value=~0;for(const byte of buf){let c=(value^byte)&255;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;value=(value>>>8)^c}return(~value)>>>0};
+  const chunk=(type,data)=>{const length=Buffer.alloc(4),sum=Buffer.alloc(4),body=Buffer.concat([Buffer.from(type),data]);length.writeUInt32BE(data.length);sum.writeUInt32BE(crc(body));return Buffer.concat([length,body,sum])};
+  const header=Buffer.alloc(13);header.writeUInt32BE(8,0);header.writeUInt32BE(8,4);header[8]=8;header[9]=2;
+  const raw=Buffer.alloc(8*25);for(let y=0;y<8;y++)for(let x=0;x<8;x++)raw.set([r,g,b],y*25+1+x*3);
+  return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',header),chunk('IDAT',zlib.deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]);
+}
+function mathNode(latex,displayMode=true){
+  const adapt=n=>({localName:n.name.slice(n.name.lastIndexOf(':')+1),children:n.children.map(adapt),getAttribute:name=>n.attrs[name]??null,get textContent(){return n.children.length?this.children.map(c=>c.textContent).join(''):n.text}});
+  const markup=katex.renderToString(latex,{output:'mathml',displayMode,throwOnError:true,trust:false,strict:'ignore'});
+  return adapt(importer.parseXml(markup.slice(markup.indexOf('<math'),markup.lastIndexOf('</math>')+7)));
+}
+// Runs the real scene builder and exporter, exactly like the export button.
+async function exportProject(project,groupMode='preserve-groups'){
+  project=JSON.parse(JSON.stringify(project));
+  const nodes=project.elements.filter(e=>e.type==='formula').map(e=>({dataset:{id:e.id},querySelector:()=>mathNode(e.latex,e.displayMode!==false)})),raster='data:image/png;base64,'+png(80,120,220).toString('base64');
+  const context={project,normalizedFromVersion:12,Uint8Array,canvas:{querySelectorAll:()=>nodes},clamp:(v,a,b)=>Math.max(a,Math.min(b,v)),el:id=>project.elements.find(e=>e.id===id),
+    window:{fflate,FlowSketchConnectorPaint:paint,FlowSketchPptxMath:mathExport,FlowSketchPptxImport:importer,FlowSketchImages:{rasterize:async()=>raster}},
+    dataUrlBytes:url=>{const [head,data]=String(url).split(',');return{mime:head.match(/^data:([^;,]+)/)[1],bytes:new Uint8Array(Buffer.from(data,'base64'))}},
+    pngBlobOfElement:async()=>({arrayBuffer:async()=>new Uint8Array(png(255,255,255)).buffer})};
+  const pick=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b));
+  vm.runInNewContext(pick('  function tokenMetrics(','  function tokenMarkup(')+pick('  function points(','  function arrowMarkerSpec(')+pick('  function pptxFormulaItem(','  async function exportPPTX('),context);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../assets/vendor/flowsketch-pptx.js'),'utf8'),context);
+  const scene=await context.pptxScene();scene.groupMode=groupMode;
+  return context.window.FlowSketchPptx.generate(scene);
+}
+const importBytes=(bytes,index=0,name='Deck')=>importer.importSlide(importer.inspect(bytes),index,{name});
+const strip=element=>{const copy=JSON.parse(JSON.stringify(element));delete copy.groupId;return copy};
+function edit(bytes,change){const files=fflate.unzipSync(bytes);change(files,{read:name=>fflate.strFromU8(files[name]),write:(name,text)=>{files[name]=fflate.strToU8(text)}});return fflate.zipSync(files)}
+// Locates the shape that carries an element's primary tag so tests can edit it like PowerPoint would.
+function primaryRange(io,id){
+  const rels=io.read('ppt/slides/_rels/slide1.xml.rels'),slide=io.read('ppt/slides/slide1.xml');
+  for(const [,rid,target] of rels.matchAll(/Id="(rId\d+)" Type="[^"]+\/tags" Target="\.\.\/tags\/([^"]+)"/g)){
+    const tag=importer.parseXml(io.read('ppt/tags/'+target)),value=JSON.parse(tag.children[0].attrs.val);
+    if(value.role==='element'&&value.id===id){const at=slide.indexOf(`r:id="${rid}"`),start=slide.lastIndexOf('<p:sp>',at)>slide.lastIndexOf('<p:pic>',at)?slide.lastIndexOf('<p:sp>',at):slide.lastIndexOf('<p:pic>',at),close=slide.slice(start,start+6)==='<p:sp>'?'</p:sp>':'</p:pic>';return{slide,start,end:slide.indexOf(close,at)+close.length}}
+  }
+  throw Error('no primary shape for '+id);
+}
+const formulaProject={version:12,name:'公式',canvas:{width:1200,height:700,bg:'#ffffff',grid:false,gridSize:20,snap:true,theme:0},groups:[],elements:[
+  {id:'f1',type:'formula',x:60,y:60,w:420,h:120,rotation:0,opacity:1,visible:true,locked:false,latex:String.raw`\frac{x_i^2+\sqrt[3]{y}}{\sqrt{z}}`,displayMode:true,fontSize:32,textColor:'#0b2d5c',fill:'transparent',stroke:'transparent',strokeWidth:0,shadow:false},
+  {id:'f2',type:'formula',x:560,y:60,w:520,h:120,rotation:0,opacity:1,visible:true,locked:false,latex:String.raw`\sum_{i=1}^n x_i+\int_0^1 x\,dx`,displayMode:true,fontSize:32,textColor:'#172554',fill:'transparent',stroke:'transparent',strokeWidth:0,shadow:false},
+  {id:'f3',type:'formula',x:60,y:260,w:420,h:160,rotation:0,opacity:1,visible:true,locked:false,latex:String.raw`f(x)=\begin{cases}x&x\ge0\\-x&x<0\end{cases}`,displayMode:true,fontSize:32,textColor:'#172554',fill:'transparent',stroke:'transparent',strokeWidth:0,shadow:false},
+  {id:'f4',type:'formula',x:560,y:260,w:520,h:120,rotation:0,opacity:1,visible:true,locked:false,latex:String.raw`\mathrm{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V`,displayMode:false,fontSize:28,textColor:'#172554',fill:'transparent',stroke:'transparent',strokeWidth:0,shadow:false},
+  {id:'t1',type:'text',x:60,y:500,w:600,h:60,rotation:0,opacity:1,visible:true,locked:false,text:'在 PowerPoint 中修改我',fontSize:24,fontWeight:700,fontFamily:'HarmonyOS Sans SC',italic:false,textColor:'#0b2d5c',fill:'transparent',stroke:'transparent',strokeWidth:0,radius:0,align:'left',vAlign:'center',textOffsetX:0,textOffsetY:0,padding:0,dash:false,shadow:false},
+  {id:'hidden1',type:'text',x:700,y:500,w:300,h:60,visible:false,text:'隐藏元素'}
+]};
+
+test('FlowSketch exports round-trip losslessly, including hidden elements, groups, canvas and layer order',async()=>{
+  for(const project of [fixtures.shapes,fixtures.connectors,fixtures.media,formulaProject]){
+    const result=importBytes(await exportProject(project));
+    assert.deepEqual(result.report,{approximated:0,skipped:0},project.name);
+    assert.equal(result.name,project.name);assert.deepEqual(result.project.canvas,project.canvas);
+    assert.deepEqual(result.project.elements.map(e=>e.id),project.elements.map(e=>e.id),project.name);
+    for(const element of project.elements)assert.deepEqual(strip(result.project.elements.find(e=>e.id===element.id)),strip(element),`${project.name} / ${element.id}`);
+    assert.deepEqual(result.project.groups,project.groups||[]);
+    for(const group of project.groups||[])for(const id of group.memberIds)assert.equal(result.project.elements.find(e=>e.id===id).groupId,group.id);
+  }
+});
+
+test('every exported shape owns a separate tag part so PowerPoint opens the deck without repair',async()=>{
+  const files=fflate.unzipSync(await exportProject(fixtures.connectors)),slide=fflate.strFromU8(files['ppt/slides/slide1.xml']),rels=fflate.strFromU8(files['ppt/slides/_rels/slide1.xml.rels']),types=fflate.strFromU8(files['[Content_Types].xml']);
+  const used=[...slide.matchAll(/<p:tags r:id="(rId\d+)"\/>/g)].map(m=>m[1]);
+  assert.ok(used.length>fixtures.connectors.elements.length,'connector arrows are tagged as parts');
+  assert.equal(new Set(used).size,used.length,'no tag relationship is shared between shapes');
+  const roles={element:0,part:0,slide:0};
+  for(const rid of used){
+    const target=rels.match(new RegExp(`Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/tags" Target="\\.\\./tags/(tag\\d+\\.xml)"`))[1];
+    assert.ok(files['ppt/tags/'+target]);assert.match(types,new RegExp(`PartName="/ppt/tags/${target}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.tags\\+xml"`));
+    const value=JSON.parse(importer.parseXml(fflate.strFromU8(files['ppt/tags/'+target])).children[0].attrs.val);roles[value.role]++;
+    if(value.role==='element'){assert.equal(value.element.id,value.id);assert.ok(value.frame&&Number.isInteger(value.frame.x))}
+  }
+  assert.equal(roles.element+roles.slide,fixtures.connectors.elements.length+1);assert.equal(roles.slide,1);
+  assert.match(slide,/<\/p:spTree><p:custDataLst><p:tags r:id="rId\d+"\/><\/p:custDataLst><\/p:cSld>/);
+});
+
+test('Office Math converts back to LaTeX that re-exports to the same OMML',()=>{
+  const sample=require('../examples/native-math.json');
+  const corpus=[...sample.elements.filter(e=>e.type==='formula').map(e=>e.latex),String.raw`\frac{x_i^2+\sqrt[3]{y}}{\sqrt{z}}`,String.raw`\sum_{i=1}^n x_i+\int_0^1 x\,dx`,String.raw`\begin{pmatrix}a&b\\c&d\end{pmatrix}`,String.raw`\begin{cases}x&x>0\\-x&x<0\end{cases}`,String.raw`\binom{n}{k}`,
+    String.raw`\hat{x}+\vec{v}+\overline{AB}+\lim_{x\to0}x`,String.raw`\alpha+\beta\Gamma\infty\le\ge\ne\cdot\times`,String.raw`\mathbb{R}^n\mathcal{L}\mathbf{x}\boldsymbol{\theta}\mathrm{d}x`,String.raw`\sin x+\cos^2\theta+\log_2 n+\max_{i} a_i`,String.raw`\left[\frac{a}{b}\right]\left\{x\right\}\left|y\right|\langle u,v\rangle`,
+    String.raw`\text{if } x\in A`,String.raw`\prod_{k=1}^{N}\left(1-\frac{1}{k^2}\right)`,String.raw`\textcolor{red}{a}+b`,String.raw`\iint_D f\,dA`,String.raw`a\quad b\qquad c\;d\:e`,String.raw`x'+y''`,String.raw`\underline{x}+\tilde{y}+\dot{z}+\ddot{w}`,String.raw`\begin{matrix}1&2&3\\4&5&6\end{matrix}`,
+    String.raw`P(A\mid B)=\frac{P(B\mid A)P(A)}{P(B)}`,String.raw`\{1,2\}\cup\emptyset`,String.raw`100\%`,String.raw`\sum\nolimits_{i} x`,String.raw`\mathrm{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V`];
+  let checked=0;
+  for(const latex of corpus)for(const display of [true,false]){
+    const omml=mathExport.toOmml(mathNode(latex,display),{fontSize:32,textColor:'#172554'});if(!omml)continue;
+    const back=importer.ommlToLatex(omml);assert.ok(back,latex);
+    assert.equal(mathExport.toOmml(mathNode(back.latex,display),{fontSize:back.fontSize,textColor:back.color}),omml,`${latex} -> ${back.latex}`);checked++;
+  }
+  assert.ok(checked>=60);
+  assert.equal(importer.ommlToLatex('<m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>𝑥</m:t></m:r><m:r><m:t>+</m:t></m:r><m:r><m:t>𝐁ℝ</m:t></m:r></m:oMath>').latex,String.raw`x+\mathbf{B}\mathbb{R}`);
+});
+
+test('PowerPoint-authored Office Math structures become editable LaTeX',()=>{
+  const m=body=>`<a14:m xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMathPara><m:oMath>${body}</m:oMath></m:oMathPara></a14:m>`,r=(t,sty)=>`<m:r>${sty?`<m:rPr><m:sty m:val="${sty}"/></m:rPr>`:''}<m:t>${t}</m:t></m:r>`;
+  const cases=[
+    [`<m:func><m:fName>${r('sin','p')}</m:fName><m:e>${r('𝜃')}</m:e></m:func>`,String.raw`\sin\theta`],
+    [`<m:eqArr><m:e>${r('𝑎')}${r('&amp;=')}${r('1')}</m:e><m:e>${r('𝑏')}${r('&amp;=')}${r('2')}</m:e></m:eqArr>`,String.raw`\begin{aligned}a&=1 \\ b&=2\end{aligned}`],
+    [`<m:limLow><m:e><m:groupChr><m:e>${r('𝑥+𝑦')}</m:e></m:groupChr></m:e><m:lim>${r('𝑛')}</m:lim></m:limLow>`,String.raw`\underbrace{x+y}_{n}`],
+    [`<m:nary><m:naryPr><m:chr m:val="∑"/></m:naryPr><m:sub>${r('𝑘')}</m:sub><m:sup/><m:e>${r('𝑎')}</m:e></m:nary>`,String.raw`\sum_{k}a`],
+    [`<m:sPre><m:sub>${r('1')}</m:sub><m:sup>${r('2')}</m:sup><m:e>${r('𝑋')}</m:e></m:sPre>`,String.raw`{}_{1}^{2}X`],
+    [`<m:borderBox><m:e>${r('𝐸')}${r('=')}${r('𝑚')}</m:e></m:borderBox>`,String.raw`\boxed{E=m}`],
+    [`<m:r><m:rPr><m:nor/></m:rPr><m:t>if x</m:t></m:r>`,String.raw`\text{if x}`]
+  ];
+  for(const [body,latex] of cases){const result=importer.ommlToLatex(m(body));assert.ok(result,latex);assert.equal(result.latex,latex);assert.equal(result.displayMode,true)}
+  assert.equal(importer.ommlToLatex(m('<m:unknownThing/>')),null);
+});
+
+test('a FlowSketch deck saved by PowerPoint keeps tags, rewritten math letters and the edits made there',()=>{
+  const bytes=fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-saved-formulas.pptx')),deck=importer.inspect(bytes),result=importer.importSlide(deck,0,{name:'x'});
+  assert.deepEqual(deck.info,[{index:0,hidden:false,title:'PowerPoint 里改过的文字',count:5,flowsketch:true,name:'公式'}]);
+  assert.match(fflate.strFromU8(fflate.unzipSync(bytes)['ppt/slides/slide1.xml']),/𝑥/,'PowerPoint stored math italic letters');
+  const byId=Object.fromEntries(result.project.elements.map(e=>[e.id,e]));
+  for(const id of ['f2','f3','f4','hidden1'])assert.deepEqual(strip(byId[id]),formulaProject.elements.find(e=>e.id===id),id);
+  assert.deepEqual(strip(byId.f1),{...formulaProject.elements[0],y:100},'moved 30 pt down in PowerPoint');
+  assert.equal(byId.t1.text,'PowerPoint 里改过的文字');assert.equal(byId.t1.fontSize,24,'font size survives a PowerPoint save');assert.ok(Math.abs(byId.t1.x-(60+100*4/3))<.01);
+  assert.equal(byId.f4.displayMode,false,'inline formulas stay inline although PPTX stores display math');
+});
+
+test('edits made in PowerPoint win over the stored element: geometry, text, colours, formulas and pictures',async()=>{
+  const shapes=await exportProject(fixtures.shapes);
+  const edited=edit(shapes,(files,io)=>{
+    let {slide,start,end}=primaryRange(io,'shape-ellipse'),shape=slide.slice(start,end)
+      .replace(/<a:off x="(\d+)" y="(\d+)"\/>/,(m,x,y)=>`<a:off x="${+x+95250}" y="${y}"/>`).replace('<a:srgbClr val="DBEAFE">','<a:srgbClr val="FF0000">').replace('<a:t>Aa 中</a:t>','<a:t>改过</a:t>').replace('prst="ellipse"','prst="hexagon"');
+    io.write('ppt/slides/slide1.xml',slide.slice(0,start)+shape+slide.slice(end));
+  });
+  const original=fixtures.shapes.elements.find(e=>e.id==='shape-ellipse'),changed=importBytes(edited).project.elements.find(e=>e.id==='shape-ellipse');
+  assert.deepEqual(strip(changed),{...original,x:original.x+10,fill:'#ff0000',text:'改过',shapeKind:'hexagon'});
+
+  const formulas=edit(await exportProject(formulaProject),(files,io)=>{let {slide,start,end}=primaryRange(io,'f1');io.write('ppt/slides/slide1.xml',slide.slice(0,start)+slide.slice(start,end).replace('>y</m:t>','>w</m:t>')+slide.slice(end))});
+  const formula=importBytes(formulas).project.elements.find(e=>e.id==='f1');
+  assert.equal(formula.latex,String.raw`\frac{x_{i}^{2}+\sqrt[3]{w}}{\sqrt{z}}`);assert.equal(formula.displayMode,true);assert.equal(formula.fontSize,32);
+
+  const media=await exportProject(fixtures.media);
+  const replaced=edit(media,(files,io)=>{const {slide,start}=primaryRange(io,'image-6'),rid=slide.slice(start).match(/r:embed="(rId\d+)"/)[1],target=io.read('ppt/slides/_rels/slide1.xml.rels').match(new RegExp(`Id="${rid}"[^>]*Target="\\.\\./media/([^"]+)"`))[1];files['ppt/media/'+target]=new Uint8Array(png(255,0,0))});
+  const image=importBytes(replaced).project.elements.find(e=>e.id==='image-6');
+  assert.equal(image.src,'data:image/png;base64,'+png(255,0,0).toString('base64'));assert.equal(image.crop,null);
+  assert.equal(importBytes(media).project.elements.find(e=>e.id==='image-2').crop.x,.1,'unchanged pictures keep their editable crop');
+});
+
+test('shapes duplicated or deleted in PowerPoint are imported as fresh elements or dropped with their parts',async()=>{
+  const bytes=await exportProject(fixtures.connectors);
+  const changed=edit(bytes,(files,io)=>{
+    let {slide,start,end}=primaryRange(io,'label-straight-none');const copy=slide.slice(start,end).replace(/<p:cNvPr id="\d+"/,'<p:cNvPr id="9001"').replace(/<a:off x="(\d+)"/,(m,x)=>`<a:off x="${+x+952500}"`);slide=slide.slice(0,end)+copy+slide.slice(end);
+    const shaft=(({start,end})=>[start,end])(primaryRange({read:name=>name==='ppt/slides/slide1.xml'?slide:io.read(name)},'straight-triangle'));slide=slide.slice(0,shaft[0])+slide.slice(shaft[1]);
+    io.write('ppt/slides/slide1.xml',slide);
+  });
+  const result=importBytes(changed),ids=result.project.elements.map(e=>e.id);
+  assert.ok(!ids.includes('straight-triangle'),'deleted connector is gone');
+  assert.equal(result.project.elements.length,fixtures.connectors.elements.length,'arrow heads of the deleted connector are not imported as stray shapes');
+  const copies=result.project.elements.filter(e=>e.text==='straight / none');assert.equal(copies.length,2);
+  assert.notEqual(copies[0].id,copies[1].id);assert.equal(copies[1].x-copies[0].x,100);
+});
+
+test('a slide authored in PowerPoint imports theme colours, layout placeholders and text styles',()=>{
+  const deck=importer.inspect(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-handmade.pptx')));
+  assert.deepEqual(deck.info.map(slide=>[slide.title,slide.count,slide.flowsketch]),[['季度汇报',2,false],['开始',5,false]]);
+  const [title,body]=importer.importSlides(deck,[0,1],{name:'季度汇报'});
+  assert.equal(title.name,'季度汇报 - 第 1 页');assert.deepEqual(title.project.canvas,{width:1280,height:720,bg:'#ffffff',grid:false,gridSize:20,snap:true,theme:0});
+  const heading=title.project.elements[0];
+  assert.deepEqual([heading.type,heading.text,heading.align,heading.vAlign,heading.fontSize,Math.round(heading.x),Math.round(heading.w)],['text','季度汇报','center','bottom',80,160,960]);
+  assert.deepEqual(body.project.elements.map(e=>[e.type,e.shapeKind||null,e.text]),[['basicShape','rect','开始'],['basicShape','ellipse','结束'],['basicShape','diamond',''],['text',null,'说明文字'],['basicShape','arrowRight','']]);
+  const start=body.project.elements[0];
+  assert.deepEqual([start.fill,start.textColor,start.align,start.vAlign,start.strokeWidth>0,start.fontFamily,start.fontSize],['#156082','#ffffff','center','center',true,'等线',24],'18 pt text becomes 24 px, matching the 0.75 pt per pixel shape scale');
+  assert.deepEqual([Math.round(start.x),Math.round(start.y),Math.round(start.w),Math.round(start.h)],[80,107,267,133]);
+  assert.deepEqual(body.report,{approximated:0,skipped:0});
+});
+
+test('text and formula sizes use the same 0.75 pt per pixel scale as shapes, while legacy untagged exports keep their old ratio',async()=>{
+  const project={version:12,name:'Sizes',canvas:{width:800,height:400,bg:'#ffffff',grid:false,gridSize:20,snap:true,theme:0},groups:[],elements:[
+    {id:'t',type:'text',x:10,y:10,w:400,h:60,rotation:0,opacity:1,visible:true,locked:false,text:'Size',fontSize:24,fontWeight:400,fontFamily:'HarmonyOS Sans SC',italic:false,textColor:'#172554',fill:'transparent',stroke:'transparent',strokeWidth:0,radius:0,align:'left',vAlign:'top',textOffsetX:0,textOffsetY:0,padding:0,dash:false,shadow:false},
+    {id:'f',type:'formula',x:10,y:100,w:300,h:80,rotation:0,opacity:1,visible:true,locked:false,latex:'x^2',displayMode:true,fontSize:32,textColor:'#172554',fill:'transparent',stroke:'transparent',strokeWidth:0,shadow:false}]};
+  const bytes=await exportProject(project),slide=fflate.strFromU8(fflate.unzipSync(bytes)['ppt/slides/slide1.xml']);
+  assert.match(slide,/<a:rPr lang="zh-CN" sz="1800"/,'24 px text is 18 pt');assert.match(slide,/<a:rPr sz="2400">/,'32 px formula is 24 pt');
+  const ext=slide.match(/name="Size".*?<a:ext cx="(\d+)"/)[1];assert.equal(+ext,400*9525,'shapes keep 9525 EMU per pixel');
+  assert.deepEqual(importBytes(bytes).project.elements.map(e=>e.fontSize),[24,32]);
+  const legacy=edit(bytes,(files,io)=>{
+    io.write('ppt/slides/slide1.xml',io.read('ppt/slides/slide1.xml').replace(/<p:custDataLst>.*?<\/p:custDataLst>/g,'').replace(/sz="1800"/g,'sz="2400"'));
+    for(const name of Object.keys(files))if(name.startsWith('ppt/tags/'))delete files[name];
+  });
+  assert.equal(importBytes(legacy).project.elements[0].fontSize,24,'old FlowSketch exports wrote 1 pt per pixel');
+  const resaved=edit(legacy,(files,io)=>io.write('docProps/app.xml',io.read('docProps/app.xml').replace('<Application>FlowSketch</Application>','<Application>Microsoft Macintosh PowerPoint</Application>')));
+  assert.equal(importBytes(resaved).project.elements[0].fontSize,32,'other producers use the visual scale');
+});
+
+test('generic connectors, groups, pictures, tables, math boxes and unsupported frames get basic support',async()=>{
+  const base=fflate.unzipSync(await globalThis.FlowSketchPptx.generate({name:'Generic',width:1280,height:720,items:[],media:[]}));
+  const P='xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
+  const sp=(id,name,x,y,w,h,inner,extra='')=>`<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${name}"${extra}/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>${inner}</p:spPr></p:sp>`;
+  const rect='<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:schemeClr val="accent1"><a:lumMod val="50000"/></a:schemeClr></a:solidFill><a:ln w="19050"><a:solidFill><a:srgbClr val="112233"/></a:solidFill></a:ln>';
+  const tree=[
+    sp(2,'A',952500,952500,1905000,952500,rect),
+    sp(3,'B',5715000,952500,1905000,952500,rect),
+    `<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="4" name="Link"/><p:cNvCxnSpPr><a:stCxn id="2" idx="3"/><a:endCxn id="3" idx="1"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm><a:off x="2857500" y="1428750"/><a:ext cx="2857500" cy="0"/></a:xfrm><a:prstGeom prst="straightConnector1"><a:avLst/></a:prstGeom><a:ln w="28575"><a:solidFill><a:srgbClr val="FF0000"/></a:solidFill><a:tailEnd type="triangle"/></a:ln></p:spPr></p:cxnSp>`,
+    `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="5" name="Group"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="952500" y="3810000"/><a:ext cx="1905000" cy="952500"/><a:chOff x="0" y="0"/><a:chExt cx="952500" cy="476250"/></a:xfrm></p:grpSpPr>${sp(6,'G1',0,0,476250,476250,'<a:prstGeom prst="ellipse"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="00FF00"><a:alpha val="50000"/></a:srgbClr></a:solidFill>')}${sp(7,'G2',476250,0,476250,476250,'<a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 50000"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="0000FF"/></a:solidFill>')}</p:grpSp>`,
+    `<p:pic><p:nvPicPr><p:cNvPr id="8" name="Picture"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdPic"/><a:srcRect l="10000" t="20000" r="30000"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm flipH="1"><a:off x="4762500" y="3810000"/><a:ext cx="952500" cy="952500"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`,
+    `<p:pic><p:nvPicPr><p:cNvPr id="9" name="Legacy"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="rIdEmf"/></p:blipFill><p:spPr><a:xfrm><a:off x="6667500" y="3810000"/><a:ext cx="952500" cy="952500"/></a:xfrm></p:spPr></p:pic>`,
+    `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="10" name="Table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="952500" y="5715000"/><a:ext cx="1905000" cy="476250"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblGrid><a:gridCol w="952500"/><a:gridCol w="952500"/></a:tblGrid><a:tr h="476250"><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>甲</a:t></a:r></a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val="EEEEEE"/></a:solidFill></a:tcPr></a:tc><a:tc><a:txBody><a:bodyPr/><a:p><a:r><a:t>乙</a:t></a:r></a:p></a:txBody><a:tcPr><a:solidFill><a:srgbClr val="DDDDDD"/></a:solidFill></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>`,
+    `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="11" name="Chart"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"/></a:graphic></p:graphicFrame>`,
+    `<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main" Requires="a14">${sp(12,'Math',5715000,5715000,1905000,476250,'<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/>').replace('</p:sp>','<p:txBody><a:bodyPr/><a:p><a14:m><m:oMathPara xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:oMath><m:sSup><m:e><m:r><m:t>𝑒</m:t></m:r></m:e><m:sup><m:r><m:t>𝑥</m:t></m:r></m:sup></m:sSup></m:oMath></m:oMathPara></a14:m></a:p></p:txBody></p:sp>')}</mc:Choice><mc:Fallback>${sp(12,'Math fallback',0,0,1,1,'')}</mc:Fallback></mc:AlternateContent>`,
+    sp(13,'Hidden',0,0,952500,952500,rect,' hidden="1"')
+  ].join('');
+  const files={...base};
+  files['ppt/slides/slide1.xml']=fflate.strToU8(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:sld ${P}><p:cSld><p:bg><p:bgPr><a:solidFill><a:srgbClr val="F0F0F0"/></a:solidFill></p:bgPr></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${tree}</p:spTree></p:cSld></p:sld>`);
+  files['ppt/slides/_rels/slide1.xml.rels']=fflate.strToU8(fflate.strFromU8(base['ppt/slides/_rels/slide1.xml.rels']).replace('</Relationships>','<Relationship Id="rIdPic" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/photo.png"/><Relationship Id="rIdEmf" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/old.emf"/></Relationships>'));
+  files['ppt/media/photo.png']=new Uint8Array(png(1,2,3));files['ppt/media/old.emf']=new Uint8Array([1,2,3]);
+  const result=importBytes(fflate.zipSync(files)),[a,b,link,g1,g2,picture,legacy,cell1,cell2,math,hidden]=result.project.elements;
+  assert.equal(result.project.elements.length,11);assert.deepEqual(result.report,{approximated:1,skipped:1});
+  assert.equal(result.project.canvas.bg,'#f0f0f0');
+  assert.deepEqual([a.type,a.fill,a.stroke,a.strokeWidth,a.x,a.y,a.w,a.h],['basicShape','#1b2480','#112233',2,100,100,200,100]);
+  assert.deepEqual([link.type,link.fromId,link.fromSide,link.toId,link.toSide,link.route,link.stroke,link.strokeWidth,link.arrowEndStyle,link.arrowStartStyle],['connector',a.id,'right',b.id,'left','straight','#ff0000',3,'triangle','none']);
+  assert.deepEqual([g1.shapeKind,g1.x,g1.y,g1.w,g1.h,g1.opacity,g1.fill],['ellipse',100,400,100,100,.5,'#00ff00']);
+  assert.deepEqual([g2.shapeKind,g2.x,g2.radius],['rect',200,50]);
+  const group=result.project.groups[0];assert.deepEqual(group.memberIds,[g1.id,g2.id]);assert.equal(g1.groupId,group.id);
+  assert.equal(picture.type,'image');assert.equal(picture.src,'data:image/png;base64,'+png(1,2,3).toString('base64'));assert.equal(picture.flipX,true);
+  assert.ok(Math.abs(picture.crop.x-.1)<1e-9&&Math.abs(picture.crop.y-.2)<1e-9&&Math.abs(picture.crop.w-.6)<1e-9&&Math.abs(picture.crop.h-.8)<1e-9);
+  assert.equal(legacy.type,'basicShape');assert.match(legacy.text,/EMF/);
+  assert.deepEqual([cell1.text,cell1.fill,cell2.text,cell2.x],['甲','#eeeeee','乙',200]);
+  assert.deepEqual([math.type,math.latex,math.displayMode],['formula','e^{x}',true]);
+  assert.equal(hidden.visible,false);
+});
+
+test('multi-slide decks list every page and import only the chosen ones as separate files',async()=>{
+  const first=fflate.unzipSync(await exportProject(fixtures.shapes)),second=fflate.unzipSync(await exportProject(formulaProject)),files={...first};
+  let pres=fflate.strFromU8(files['ppt/presentation.xml']),rels=fflate.strFromU8(files['ppt/_rels/presentation.xml.rels']),types=fflate.strFromU8(files['[Content_Types].xml']);
+  for(const [name,bytes] of Object.entries(second))if(/^ppt\/(tags|media)\//.test(name)){const renamed=name.replace(/(tags\/tag|media\/)/,'$1s2-');files[renamed]=bytes;if(name.includes('/tags/'))types=types.replace('</Types>',`<Override PartName="/${renamed}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.tags+xml"/></Types>`)}
+  if(!types.includes('Extension="png"'))types=types.replace('<Default Extension="xml"','<Default Extension="png" ContentType="image/png"/><Default Extension="xml"');
+  files['ppt/slides/slide2.xml']=fflate.strToU8(fflate.strFromU8(second['ppt/slides/slide1.xml']).replace('<p:sld ','<p:sld show="0" '));
+  files['ppt/slides/_rels/slide2.xml.rels']=fflate.strToU8(fflate.strFromU8(second['ppt/slides/_rels/slide1.xml.rels']).replace(/Target="\.\.\/(tags\/tag|media\/)/g,'Target="../$1s2-'));
+  types=types.replace('</Types>','<Override PartName="/ppt/slides/slide2.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>');
+  rels=rels.replace('</Relationships>','<Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/></Relationships>');
+  pres=pres.replace('</p:sldIdLst>','<p:sldId id="257" r:id="rId9"/></p:sldIdLst>');
+  Object.assign(files,{'ppt/presentation.xml':fflate.strToU8(pres),'ppt/_rels/presentation.xml.rels':fflate.strToU8(rels),'[Content_Types].xml':fflate.strToU8(types)});
+  const deck=importer.inspect(fflate.zipSync(files));
+  assert.deepEqual(deck.info.map(slide=>[slide.index,slide.hidden,slide.name,slide.count]),[[0,false,'PPTX all shapes and styles',60],[1,true,'公式',5]]);
+  const chosen=importer.importSlides(deck,[1],{name:'Deck'});
+  assert.equal(chosen.length,1);assert.equal(chosen[0].name,'公式');assert.deepEqual(chosen[0].project.elements.map(e=>e.id),formulaProject.elements.map(e=>e.id));
+});
+
+test('files that are not PowerPoint packages are rejected with a readable error',()=>{
+  assert.throws(()=>importer.inspect(new Uint8Array([1,2,3,4])),/不是有效的 PPTX 文件/);
+  assert.throws(()=>importer.inspect(fflate.zipSync({'hello.txt':fflate.strToU8('hi')})),/不是有效的 PPTX 文件/);
+});
+
+test('the editor loads the importer, accepts PPTX in the picker and drop zone and asks which pages to import',()=>{
+  const at=name=>html.indexOf(`<script src="${name}`);
+  assert.ok(at('assets/vendor/flowsketch-pptx.js')<at('assets/js/pptx-import.js')&&at('assets/js/pptx-import.js')<html.indexOf('<script>\n'));
+  assert.match(html,/<input id="jsonInput" type="file" accept="[^"]*\.pptx[^"]*"/);
+  assert.match(html,/projectFiles=all\.filter\([^;]*isPptxFile\(file\)\|\|isLegacyPpt\(file\)\)/);
+  assert.match(html,/let indices=deck\.slides\.length>1\?await choosePptxSlides\(file\.name,deck\.info\):\[0\]/);
+  assert.match(html,/暂不支持旧版 \.ppt，请在 PowerPoint 中另存为 \.pptx 后再导入/);
+  assert.match(html,/let items=file\.items\|\|parseImportedPayload\(/);
+});

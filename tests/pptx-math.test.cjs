@@ -99,7 +99,7 @@ test('unsupported formulas retain the existing image path and mixed layers retai
 });
 test('export page loads the converter before the exporter and reports formula fallback counts',()=>{
   assert.ok(html.indexOf('assets/js/pptx-math.js')<html.indexOf('assets/vendor/flowsketch-pptx.js'));
-  assert.match(html,/append\(pptxFormulaItem\(e,key\)\)/);assert.match(html,/scene\.items\.filter\(item=>item\.formulaFallback\)/);
+  assert.match(html,/let formula=pptxFormulaItem\(e,key\);.*append\(formula\)/);assert.match(html,/scene\.items\.filter\(item=>item\.formulaFallback\)/);
 });
 test('importable trial contains seven convertible formulas and one deliberate image fallback',()=>{
   const sample=require('../examples/native-math.json'),formulas=sample.elements.filter(item=>item.type==='formula');
