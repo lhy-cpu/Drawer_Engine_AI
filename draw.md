@@ -118,6 +118,8 @@ FlowSketch 会补齐部分缺省字段，但 AI 应尽量输出完整字段，�
 | `groupId` | 所属组合 ID；未组合时为 `null`。必须与顶层 `groups` 中的记录一致。 |
 | `fontWeight` | 界面常用 400、600、700、800。 |
 | `italic` | 是否使用斜体。 |
+| `underline` | 可选，是否给文字加下划线。 |
+| `lineHeight` | 可选，行高倍数（0.5–5），缺省为 1.25。 |
 | `strokeWidth` | 0-12。普通节点建议 1-3。 |
 | `radius` | 圆角半径；对 `basicShape` 的矩形有效。 |
 | `align` | `left`、`center`、`right`。 |

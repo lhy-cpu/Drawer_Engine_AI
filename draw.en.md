@@ -118,6 +118,8 @@ The following fields apply to most element types except `connector`:
 | `groupId` | ID of the true group containing the element, or `null`. It must match a record in top-level `groups`. |
 | `fontWeight` | The UI commonly uses 400, 600, 700, and 800. |
 | `italic` | Whether text is italic. |
+| `underline` | Optional; underlines the text. |
+| `lineHeight` | Optional line height multiplier (0.5–5); 1.25 when omitted. |
 | `strokeWidth` | 0-12. Use 1-3 for most nodes. |
 | `radius` | Corner radius. It affects rectangular `basicShape` elements. |
 | `align` | `left`, `center`, or `right`. |

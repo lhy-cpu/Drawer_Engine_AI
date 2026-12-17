@@ -208,49 +208,81 @@
     return{kind,local:inherited.map(n=>dig(n,'p:txBody','a:lstStyle')).filter(Boolean),global:[master,ctx.defaultText].filter(Boolean),bodyPrs:inherited.map(n=>dig(n,'p:txBody','a:bodyPr')).filter(Boolean)};
   }
   const first=(chain,read)=>{for(const node of chain){const value=read(node);if(value!=null)return value}return null};
+  // Bullet glyphs in symbol fonts are stored as the font's private characters; map the common ones to Unicode.
+  const BULLET_FONTS={wingdings:{'Ø':'➢','§':'■','q':'❑','ü':'✓','Ü':'✓','v':'❖','n':'■','l':'●','Ÿ':'•','ð':'➔','à':'➔','Ú':'➢','¨':'◆','o':'❍','w':'⬥','p':'◻','û':'✗','ª':'★'},'wingdings 3':{'Ø':'►','}':'▶','u':'▶','Æ':'►','Ã':'▷','Ö':'▶'},symbol:{'·':'•','Ø':'➢','®':'→','¨':'♦'}};
+  function numberLabel(type,n){
+    const m=/^(arabic|alphaLc|alphaUc|romanLc|romanUc|circleNumDbPlain|circleNumWdBlackPlain|circleNumWdWhitePlain|ea1ChsPeriod|ea1ChsPlain|ea1JpnChsDbPeriod)(.*)$/.exec(type||'')||[null,'arabic','Period'],base=m[1],tail=m[2];
+    const roman=v=>[[1000,'m'],[900,'cm'],[500,'d'],[400,'cd'],[100,'c'],[90,'xc'],[50,'l'],[40,'xl'],[10,'x'],[9,'ix'],[5,'v'],[4,'iv'],[1,'i']].reduce((s,[k,r])=>{while(v>=k){s+=r;v-=k}return s},'');
+    const alpha=v=>{let s='';while(v>0){v--;s=String.fromCharCode(97+v%26)+s;v=Math.floor(v/26)}return s};
+    const chs=v=>{const d='零一二三四五六七八九';return v<10?d[v]:v<20?'十'+(v%10?d[v%10]:''):d[Math.floor(v/10)%10]+'十'+(v%10?d[v%10]:'')};
+    if(base.startsWith('circleNum'))return String.fromCodePoint(base==='circleNumWdBlackPlain'&&n<=10?0x2775+n:n<=20?0x245f+n:0x24ea);
+    if(base.startsWith('ea1'))return chs(n)+(base==='ea1ChsPlain'?'':'、');
+    const v=base==='arabic'?String(n):base==='alphaLc'?alpha(n):base==='alphaUc'?alpha(n).toUpperCase():base==='romanLc'?roman(n):roman(n).toUpperCase();
+    return tail==='ParenBoth'?'('+v+')':tail==='ParenR'?v+')':tail==='Plain'?v:tail==='Minus'?'- '+v+' -':v+'.';
+  }
   function readText(body,ctx,shape,src=textSources(ctx)){
     if(!body)return null;
     const local=[kid(body,'a:lstStyle'),...src.local].filter(Boolean),lists=[...local,...src.global],bodyPrs=[kid(body,'a:bodyPr'),...src.bodyPrs].filter(Boolean),style=kid(shape,'p:style'),paragraphs=kids(body,'a:p'),math=[];
-    const pChain=p=>{const pPr=kid(p,'a:pPr'),level=clamp(num(pPr?.attrs.lvl,0),0,8)+1;return[pPr,...lists.map(l=>kid(l,'a:lvl'+level+'pPr'))].filter(Boolean)};
-    let firstText=null,firstAny=null,plain='';
-    const lines=paragraphs.map(p=>{
-      let line='';
+    const levelOf=p=>clamp(num(kid(p,'a:pPr')?.attrs.lvl,0),0,8);
+    const pChain=p=>[kid(p,'a:pPr'),...lists.map(l=>kid(l,'a:lvl'+(levelOf(p)+1)+'pPr'))].filter(Boolean);
+    const bodyAttr=name=>first(bodyPrs,b=>b.attrs[name]??null);
+    const autofit=first(bodyPrs,b=>b.children.find(c=>['a:normAutofit','a:noAutofit','a:spAutoFit'].includes(c.name))||null),scale=autofit?.name==='a:normAutofit'?pct(autofit.attrs.fontScale,100000)/100000:1,reduction=autofit?.name==='a:normAutofit'?pct(autofit.attrs.lnSpcReduction,0)/100000:0;
+    const fontRef=kid(style,'a:fontRef'),solid=chain=>{const f=first(chain,r=>readFill(r,ctx));return f?.kind==='solid'?f.color:null};
+    const refFont=fontRef?.attrs.idx==='major'?'+mj':fontRef?.attrs.idx==='minor'?'+mn':null,major=src.kind==='title'?'+mj':'+mn';
+    // Formatting of one run, most specific first (see textSources)
+    function resolve(p,run,text){
+      const level=levelOf(p)+1,pp=pChain(p),own=kid(run,'a:rPr')||(run?null:kid(p,'a:endParaRPr')),rChain=[own,...pp.map(x=>kid(x,'a:defRPr'))].filter(Boolean);
+      const localR=[own,kid(p,'a:pPr'),...local.map(l=>kid(l,'a:lvl'+level+'pPr'))].filter(Boolean).map(x=>x===own?x:kid(x,'a:defRPr')).filter(Boolean),globalR=src.global.map(l=>kid(kid(l,'a:lvl'+level+'pPr'),'a:defRPr')).filter(Boolean);
+      const color=solid(localR)||src.textColor||(fontRef&&readColor(fontRef,ctx))||solid(globalR)||readColor({name:'a:schemeClr',attrs:{val:'tx1'},children:[]},ctx);
+      const face=tag=>themeFont(first(localR,r=>kid(r,tag)?.attrs.typeface||null)||(refFont&&refFont+(tag==='a:ea'?'-ea':'-lt'))||first(globalR,r=>kid(r,tag)?.attrs.typeface||null),ctx);
+      const latin=face('a:latin'),ea=face('a:ea'),themeLatin=themeFont(major+'-lt',ctx),themeEa=themeFont(major+'-ea',ctx);
+      const fontSize=(num(first(rChain,r=>r.attrs.sz??null),0)/100||18)*scale*(ctx.pxPerPt||PX_PER_PT);
+      const spcPct=first(pp,x=>{const v=dig(x,'a:lnSpc','a:spcPct')?.attrs.val;return v==null?null:pct(v)/100000}),spcPts=first(pp,x=>{const v=dig(x,'a:lnSpc','a:spcPts')?.attrs.val;return v==null?null:num(v)/100});
+      const gap=tag=>{const pts=first(pp,x=>{const v=dig(x,tag,'a:spcPts')?.attrs.val;return v==null?null:num(v)/100});if(pts!=null)return pts*(ctx.pxPerPt||PX_PER_PT);const p100=first(pp,x=>{const v=dig(x,tag,'a:spcPct')?.attrs.val;return v==null?null:pct(v)/100000});return p100!=null?p100*fontSize*1.2:0};
+      // PowerPoint's single line spacing is about 1.2 em; FlowSketch stores a CSS line-height multiplier.
+      const lineHeight=(spcPts!=null&&fontSize?spcPts*(ctx.pxPerPt||PX_PER_PT)/fontSize:1.2*(spcPct??1))*(1-reduction);
+      return{fontSize,bold:on(first(localR,r=>r.attrs.b??null)??(src.bold?'1':null)??first(globalR,r=>r.attrs.b??null)),italic:on(first(rChain,r=>r.attrs.i??null)),underline:!!first(rChain,r=>r.attrs.u??null)&&first(rChain,r=>r.attrs.u??null)!=='none',color,fontFamily:(CJK.test(text)?ea||latin||themeEa||themeLatin:latin||ea||themeLatin)||null,
+        align:{l:'left',ctr:'center',r:'right',just:'left',dist:'center',thaiDist:'center',justLow:'left'}[first(pp,x=>x.attrs.algn??null)||'l']||'left',lineHeight:+lineHeight.toFixed(3),lineHeightExplicit:spcPct!=null||spcPts!=null||reduction>0,spaceBefore:gap('a:spcBef'),spaceAfter:gap('a:spcAft')};
+    }
+    let firstText=null,firstAny=null,plain='';const counters=[];
+    const paras=paragraphs.map(p=>{
+      let line='',run=null,anyRun=null;
       for(const c of expand(p.children)){
-        if(c.name==='a:r'||c.name==='a:fld'){const raw=c.attrs.type==='slidenum'&&ctx.slideNumber?String(ctx.slideNumber):textOf(kid(c,'a:t')),caps=first([kid(c,'a:rPr'),...pChain(p).map(x=>kid(x,'a:defRPr'))].filter(Boolean),r=>r.attrs.cap??null),t=caps==='all'||caps==='small'?raw.toUpperCase():raw;line+=t;plain+=t;if(!firstAny)firstAny={run:c,p};if(t.trim()&&!firstText)firstText={run:c,p}}
+        if(c.name==='a:r'||c.name==='a:fld'){const raw=c.attrs.type==='slidenum'&&ctx.slideNumber?String(ctx.slideNumber):textOf(kid(c,'a:t')),caps=first([kid(c,'a:rPr'),...pChain(p).map(x=>kid(x,'a:defRPr'))].filter(Boolean),r=>r.attrs.cap??null),t=caps==='all'||caps==='small'?raw.toUpperCase():raw;line+=t;plain+=t;anyRun=anyRun||c;if(t.trim()&&!run)run=c;if(!firstAny)firstAny={run:c,p};if(t.trim()&&!firstText)firstText={run:c,p}}
         else if(c.name==='a:br')line+='\n';
         else if(c.name==='a14:m'){math.push(c);line+=textOf(c);if(!firstText)firstText={run:null,p}}
       }
-      return line;
+      const level=levelOf(p),pp=pChain(p),bullet=first(pp,x=>x.children.find(c=>['a:buNone','a:buChar','a:buAutoNum','a:buBlip'].includes(c.name))||null);
+      let prefix='';
+      if(line.trim()&&bullet&&bullet.name!=='a:buNone'){
+        if(bullet.name==='a:buAutoNum'){counters.length=level+1;counters[level]=(counters[level]??num(bullet.attrs.startAt,1)-1)+1;prefix=numberLabel(bullet.attrs.type,counters[level])}
+        else{const face=String(first(pp,x=>kid(x,'a:buFont')?.attrs.typeface||null)||'').toLowerCase(),raw=bullet.name==='a:buChar'?bullet.attrs.char||'•':'•',code=raw.codePointAt(0),ch=code>=0xf020&&code<=0xf0ff?String.fromCharCode(code-0xf000):raw;prefix=BULLET_FONTS[face]?.[ch]||(ch===raw?raw:'•')}
+      }else if(line.trim())counters.length=level;
+      // Bullets sit at marL+indent and text starts at marL; em/en spaces approximate those positions.
+      const st=resolve(p,run||anyRun,line),em=st.fontSize/(ctx.pxPerPt||PX_PER_PT)*12700,marL=num(first(pp,x=>x.attrs.marL??null),0),hang=num(first(pp,x=>x.attrs.indent??null),0),at=Math.max(0,prefix?marL+hang:marL);
+      const lead=line.trim()?'\u2003'.repeat(Math.round(at/em)):'',gap=prefix?'\u2002'.repeat(Math.max(1,Math.round((marL-at-Array.from(prefix).reduce((w,ch)=>w+charEm(ch),0)*em)/(em/2)))):'';
+      return{text:lead+prefix+gap+line,style:st,bullet:!!prefix};
     });
-    const pick=firstText||firstAny||{run:null,p:paragraphs[0]},pp=pChain(pick.p),own=kid(pick.run,'a:rPr')||(pick.run?null:kid(pick.p,'a:endParaRPr')),rChain=[own,...pp.map(x=>kid(x,'a:defRPr'))].filter(Boolean);
-    const level=clamp(num(kid(pick.p,'a:pPr')?.attrs.lvl,0),0,8)+1,localR=[own,kid(pick.p,'a:pPr'),...local.map(l=>kid(l,'a:lvl'+level+'pPr'))].filter(Boolean).map(x=>x===own?x:kid(x,'a:defRPr')).filter(Boolean),globalR=src.global.map(l=>kid(kid(l,'a:lvl'+level+'pPr'),'a:defRPr')).filter(Boolean);
-    const text=lines.join('\n').replace(/\s+$/,m=>m.replace(/[^\n]/g,'')).replace(/\n+$/,'');
-    const fontRef=kid(style,'a:fontRef'),solid=chain=>{const f=first(chain,r=>readFill(r,ctx));return f?.kind==='solid'?f.color:null};
-    const color=solid(localR)||src.textColor||(fontRef&&readColor(fontRef,ctx))||solid(globalR)||readColor({name:'a:schemeClr',attrs:{val:'tx1'},children:[]},ctx);
-    const refFont=fontRef?.attrs.idx==='major'?'+mj':fontRef?.attrs.idx==='minor'?'+mn':null;
-    const face=tag=>themeFont(first(localR,r=>kid(r,tag)?.attrs.typeface||null)||(refFont&&refFont+(tag==='a:ea'?'-ea':'-lt'))||first(globalR,r=>kid(r,tag)?.attrs.typeface||null),ctx),major=src.kind==='title'?'+mj':'+mn';
-    const latin=face('a:latin'),ea=face('a:ea'),themeLatin=themeFont(major+'-lt',ctx),themeEa=themeFont(major+'-ea',ctx);
-    const font=CJK.test(text)?ea||latin||themeEa||themeLatin:latin||ea||themeLatin;
-    const autofit=first(bodyPrs,b=>b.children.find(c=>['a:normAutofit','a:noAutofit','a:spAutoFit'].includes(c.name))||null),scale=autofit?.name==='a:normAutofit'?pct(autofit.attrs.fontScale,100000)/100000:1;
-    const spacing=first(pp,x=>{const v=dig(x,'a:lnSpc','a:spcPct')?.attrs.val;return v==null?null:pct(v)/100000})||1;
-    const bodyAttr=name=>first(bodyPrs,b=>b.attrs[name]??null),algn=first(pp,x=>x.attrs.algn??null)||'l';
+    const pick=firstText||firstAny||{run:null,p:paragraphs[0]},text=paras.map(x=>x.text).join('\n').replace(/\s+$/,m=>m.replace(/[^\n]/g,'')).replace(/\n+$/,'');
+    const main=paras[paragraphs.indexOf(pick.p)]?.style||resolve(pick.p,pick.run,text);
     return{
-      text,math,plain,hasRun:!!(firstText?.run||firstAny),
-      fontSize:(num(first(rChain,r=>r.attrs.sz??null),0)/100||18)*scale*(ctx.pxPerPt||PX_PER_PT),bold:on(first(localR,r=>r.attrs.b??null)??(src.bold?'1':null)??first(globalR,r=>r.attrs.b??null)),italic:on(first(rChain,r=>r.attrs.i??null)),color,fontFamily:font||null,
-      align:{l:'left',ctr:'center',r:'right',just:'left',dist:'center',thaiDist:'center',justLow:'left'}[algn]||'left',
-      vAlign:{t:'top',ctr:'center',b:'bottom'}[bodyAttr('anchor')||'t']||'top',
+      text,math,plain,hasRun:!!(firstText?.run||firstAny),paragraphs:paras,
+      ...main,bullets:paras.some(x=>x.bullet),
+      vAlign:{t:'top',ctr:'center',b:'bottom'}[bodyAttr('anchor')||'t']||'top',vert:bodyAttr('vert')||'horz',
       padding:num(bodyAttr('lIns'),91440)/EMU,
       // PowerPoint shrinks "shrink text on overflow" boxes while rendering; without a saved fontScale the size has to be estimated.
-      shrink:autofit?.name==='a:normAutofit'&&autofit.attrs.fontScale==null,spacing,
+      shrink:autofit?.name==='a:normAutofit'&&autofit.attrs.fontScale==null,
       insets:{l:num(bodyAttr('lIns'),91440)/EMU,r:num(bodyAttr('rIns'),91440)/EMU,t:num(bodyAttr('tIns'),45720)/EMU,b:num(bodyAttr('bIns'),45720)/EMU}
     };
   }
-  const charEm=ch=>CJK.test(ch)?1:/[A-Z]/.test(ch)?.62:/[a-z0-9]/.test(ch)?.5:ch===' '?.27:.4;
-  // Rough line-wrapping estimate (CJK glyphs are 1 em wide, Latin about half) used to emulate PowerPoint's autofit shrink.
+  const charEm=ch=>CJK.test(ch)?1:/[A-Z]/.test(ch)?.62:/[a-z0-9]/.test(ch)?.5:/[\u2002\u2003]/.test(ch)?(ch==='\u2003'?1:.5):ch===' '?.27:.4;
+  // Rough line-wrapping estimate (CJK glyphs are 1 em wide, Latin about half), used for autofit and for stacking split paragraphs.
+  function estimateLines(text,size,width){
+    return text.split('\n').reduce((count,para)=>{let x=0,n=1;for(const token of para.match(/[\u3000-\u9fff\uff00-\uffef]|[^\s\u3000-\u9fff\uff00-\uffef]+\s*|\s+/g)||[]){const tw=Array.from(token).reduce((sum,ch)=>sum+charEm(ch),0)*size;if(x>0&&x+tw>width){n++;x=tw}else x+=tw}return count+n},0);
+  }
   function fitScale(t,w,h){
     const width=Math.max(1,w-t.insets.l-t.insets.r),height=Math.max(1,h-t.insets.t-t.insets.b);
-    const lines=size=>t.text.split('\n').reduce((count,para)=>{let x=0,n=1;for(const token of para.match(/[\u3000-\u9fff\uff00-\uffef]|[^\s\u3000-\u9fff\uff00-\uffef]+\s*|\s+/g)||[]){const tw=Array.from(token).reduce((sum,ch)=>sum+charEm(ch),0)*size;if(x>0&&x+tw>width){n++;x=tw}else x+=tw}return count+n},0);
-    for(let scale=1;scale>.25;scale-=.05){const size=t.fontSize*scale;if(lines(size)*size*1.2*t.spacing<=height)return scale}
+    for(let scale=1;scale>.25;scale-=.05){const size=t.fontSize*scale;if(estimateLines(t.text,size,width)*size*t.lineHeight<=height)return scale}
     return .25;
   }
 
@@ -422,8 +454,32 @@
   function applyText(e,t,k){
     if(!t)return;
     const scale=t.shrink&&t.text.trim()?fitScale(t,e.w/k,e.h/k):1;
-    Object.assign(e,{text:t.text,fontSize:Math.max(1,t.fontSize*k*scale),fontWeight:t.bold?700:400,italic:t.italic,textColor:css(t.color)||'#172554',align:t.align,vAlign:t.vAlign,padding:Math.max(0,t.padding*k)});
+    Object.assign(e,{text:t.text,fontSize:Math.max(1,t.fontSize*k*scale),fontWeight:t.bold?700:400,italic:t.italic,underline:t.underline,lineHeight:t.lineHeight,textColor:css(t.color)||'#172554',align:t.align,vAlign:t.vAlign,padding:Math.max(0,t.padding*k)});
     if(t.fontFamily)e.fontFamily=t.fontFamily;
+  }
+  // Paragraphs with different formatting each become a text element, stacked the way PowerPoint lays them out.
+  function mixedParagraphs(t){
+    const key=p=>[Math.round(p.style.fontSize*2),p.style.bold,p.style.italic,p.style.underline,hexOf(p.style.color),p.style.fontFamily,p.style.align].join('|');
+    const filled=t.paragraphs.filter(p=>p.text.trim());return filled.length>1&&new Set(filled.map(key)).size>1;
+  }
+  function paragraphElements(t,f,k,fresh){
+    const scale=t.shrink?fitScale(t,f.w/k,f.h/k):1,width=Math.max(1,f.w/k-t.insets.l-t.insets.r);
+    const items=t.paragraphs.map((p,i)=>{const size=p.style.fontSize*scale;return{p,size,before:i?p.style.spaceBefore:0,after:p.style.spaceAfter,h:(p.text.trim()?estimateLines(p.text,size,width):1)*size*p.style.lineHeight}});
+    const total=items.reduce((s,it)=>s+it.before+it.h+it.after,0);
+    let y=t.vAlign==='bottom'?f.h/k-t.insets.b-total:t.vAlign==='center'?(f.h/k-total)/2:t.insets.t;
+    const out=[],pad=t.insets.l;
+    for(const it of items){
+      y+=it.before;
+      if(it.p.text.trim()){const st=it.p.style;out.push({...element(fresh(),'text',{x:f.x,y:f.y+(y-pad)*k,w:f.w,h:(it.h+2*pad+2)*k,rot:0}),text:it.p.text,fontSize:Math.max(1,it.size*k),fontWeight:st.bold?700:400,italic:st.italic,underline:st.underline,lineHeight:st.lineHeight,textColor:css(st.color)||'#172554',fontFamily:st.fontFamily||'HarmonyOS Sans SC',align:st.align,vAlign:'top',padding:pad*k})}
+      y+=it.h+it.after;
+    }
+    return out;
+  }
+  // Vertical text: rotated text turns the text element; East Asian vertical text stacks the characters.
+  function verticalText(e,t,k,fresh,report){
+    if(['vert','vert270'].includes(t.vert)){const cx=e.x+e.w/2,cy=e.y+e.h/2,el={...e,id:fresh(),type:'text',x:cx-e.h/2,y:cy-e.w/2,w:e.h,h:e.w,rotation:normAngle((e.rotation||0)+(t.vert==='vert'?90:270)),fill:'transparent',stroke:'transparent',strokeWidth:0,shadow:false};if(e.type==='text')return[el];e.text='';return[e,el]}
+    if(['eaVert','wordArtVert','mongolianVert','wordArtVertRtl'].includes(t.vert)){report.approximated++;e.text=Array.from(t.text.replace(/\n/g,'')).join('\n')}
+    return[e];
   }
   function applyPaint(e,v,k){
     const fill=v.fill.kind==='solid'?v.fill.color:null,line=v.line.color&&v.line.width>0?v.line:null,alphas=[fill?.alpha,line?.color.alpha].filter(a=>a!=null);
@@ -645,6 +701,11 @@
       else if(prst==='flowChartTerminator')e.radius=min/2;
     }else Object.assign(e,{fill:'transparent',stroke:'transparent',strokeWidth:0,shadow:!!v.shadow});
     if(!hasText&&t)e.text='';
+    if(hasText&&!f.rot&&!t.math.length&&mixedParagraphs(t)){
+      const parts=paragraphElements(t,f,k,fresh),members=e.type==='text'?parts:[Object.assign(e,{text:''}),...parts];
+      members.forEach(m=>{m.bundle=true});out.push(...members);return out;
+    }
+    if(hasText&&t.vert&&t.vert!=='horz'){const made=verticalText(e,t,k,fresh,report);if(made.length>1)made.forEach(m=>{m.bundle=true});out.push(...made);return out}
     out.push(e);return out;
   }
   // Built-in table styles are referenced by id only (PowerPoint never writes their definitions), so their look is encoded here:
@@ -703,12 +764,12 @@
     const tree=kid(drawing,'dsp:spTree');
     if(!tree){
       const texts=model?kids(kid(model,'dgm:ptLst'),'dgm:pt').filter(p=>!p.attrs.type||p.attrs.type==='node').map(p=>textOf(kid(p,'dgm:t')).trim()).filter(Boolean):[];
-      report.approximated++;return[{...element(fresh(),'basicShape',pxFrame(mapFrame(entry.chain,x),k)),shapeKind:'rect',fill:'#f8fafc',stroke:'#94a3b8',strokeWidth:1,dash:true,text:'SmartArt'+(texts.length?'：'+texts.join(' / '):''),fontSize:16,textColor:'#475569',tableGroup:true}];
+      report.approximated++;return[{...element(fresh(),'basicShape',pxFrame(mapFrame(entry.chain,x),k)),shapeKind:'rect',fill:'#f8fafc',stroke:'#94a3b8',strokeWidth:1,dash:true,text:'SmartArt'+(texts.length?'：'+texts.join(' / '):''),fontSize:16,textColor:'#475569',bundle:true}];
     }
     const frame={x:x.x,y:x.y,w:x.w,h:x.h,rot:x.rot,flipH:x.flipH,flipV:x.flipV,chX:0,chY:0,chW:x.w,chH:x.h},partCtx={...ctx,rels:ctx.pkg.rels(drawingPath)},out=[],links=[];
     for(const child of collect(fromDsp(tree),report)){
       const sub={...child,chain:[...entry.chain,frame,...child.chain],ctx:partCtx};sub.frameEmu=entryFrame(sub,partCtx);
-      for(const e of convertGeneric(sub,ctx,k,report,fresh,links)){e.tableGroup=true;out.push(e)}
+      for(const e of convertGeneric(sub,ctx,k,report,fresh,links)){e.bundle=true;out.push(e)}
     }
     return out;
   }
@@ -756,7 +817,7 @@
     const line=(fx0,fy0,w,h,l)=>({...element(fresh(),'basicShape',frame(fx0,fy0,w,h)),shapeKind:'rect',fill:css(l.color),text:''});
     for(let k2=0;k2<=nr;k2++)for(let c=0;c<nc;){const l=hEdge(k2,c);let end=c+1;if(l)while(end<nc&&same(hEdge(k2,end),l))end++;if(l){const w=l.width*EMU;out.push(line(colX[c]-(c===0?w/2:0),rowY[k2]-w/2,colX[end]-colX[c]+(c===0?w/2:0)+(end===nc?w/2:0),w,l))}c=end}
     for(let k2=0;k2<=nc;k2++)for(let r=0;r<nr;){const l=vEdge(k2,r);let end=r+1;if(l)while(end<nr&&same(vEdge(k2,end),l))end++;if(l){const w=l.width*EMU;out.push(line(colX[k2]-w/2,rowY[r],w,rowY[end]-rowY[r],l))}r=end}
-    out.forEach(e=>{e.tableGroup=true});
+    out.forEach(e=>{e.bundle=true});
     return out;
   }
 
@@ -796,6 +857,8 @@
       if(Math.abs(t.fontSize/ctx.pxPerPt*100-Math.round((Number(e.fontSize)||18)*75))>.5)e.fontSize=t.fontSize*k;
       if(t.bold!==((Number(e.fontWeight)||400)>=600))e.fontWeight=t.bold?700:400;
       if(t.italic!==!!e.italic)e.italic=t.italic;
+      if(t.underline!==!!e.underline)e.underline=t.underline;
+      if(t.lineHeightExplicit&&Math.abs(t.lineHeight-(Number(e.lineHeight)||1.25))>.02)e.lineHeight=t.lineHeight;
       if(t.color&&!sameColor(t.color,e.textColor||'#172554'))e.textColor=css(t.color);
       if(t.align!==(['left','center','right'].includes(e.align)?e.align:'center'))e.align=t.align;
       if(t.vAlign!==(['top','center','bottom'].includes(e.vAlign)?e.vAlign:'center'))e.vAlign=t.vAlign;
@@ -869,7 +932,7 @@
       }else made=convertGeneric(entry,ctx,k,report,fresh,links);
       const shapeId=dig(nvOf(entry.node),'p:cNvPr')?.attrs.id;if(shapeId!=null&&made[0])byShape.set(shapeId,made[0]);
       const hidden=on(dig(nvOf(entry.node),'p:cNvPr')?.attrs.hidden);
-      for(const e of made){if(hidden)e.visible=false;elements.push(e);const table=e.tableGroup;delete e.tableGroup;if((entry.groupKey||table)&&e.type!=='connector')groupKeys.set(e,entry.groupKey||'table-'+entries.indexOf(entry))}
+      for(const e of made){if(hidden)e.visible=false;elements.push(e);const table=e.bundle;delete e.bundle;if((entry.groupKey||table)&&e.type!=='connector')groupKeys.set(e,entry.groupKey||'table-'+entries.indexOf(entry))}
     }
     bindLinks(links,byShape);
     for(const h of slideMeta?.hidden||[]){

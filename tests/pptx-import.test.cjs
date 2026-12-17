@@ -202,7 +202,8 @@ test('PowerPoint themes: master text styles, placeholder inheritance, locked mas
   const heading=title.project.elements.find(e=>e.text==='季度汇报 Quarterly Review'),subtitle=title.project.elements.find(e=>e.text==='副标题 Subtitle');
   assert.deepEqual([heading.textColor,heading.fontSize,heading.fontFamily,heading.align],['#90c226',72,'Trebuchet MS','right'],'title style comes from the layout placeholder and the master title style');
   assert.deepEqual([subtitle.textColor,subtitle.fontSize],['#808080',24]);
-  const bullets=body.project.elements.find(e=>(e.text||'').startsWith('第一条要点'));assert.deepEqual([bullets.textColor,bullets.fontSize],['#404040',24],'body text uses the master body style');
+  const bullets=body.project.elements.find(e=>(e.text||'').includes('第一条要点'));assert.deepEqual([bullets.textColor,bullets.fontSize],['#404040',24],'body text uses the master body style');
+  assert.equal(bullets.text,'▶\u2002\u2002第一条要点\n▶\u2002\u2002第二条要点\n▶\u2002\u2002Third point','Wingdings 3 bullets from the master body style');
   assert.deepEqual(body.project.elements.find(e=>e.text==='强调 Note').fill,'#90c226');
   assert.ok(empty.project.elements.every(e=>e.locked),'an unfilled title placeholder is not imported');
   assert.deepEqual(empty.report,{approximated:0,skipped:0});
@@ -218,7 +219,7 @@ test('theme backgrounds become locked four-corner gradients and translucent mast
   assert.deepEqual(background.gradientColors,{tl:'#f78925',tr:'#cf3f09',bl:'#d7460a',br:'#680d00'},'tint and shade are applied in linear RGB like PowerPoint');
   assert.equal(project.canvas.bg,background.fill);
   assert.deepEqual([overlay.type,overlay.opacity,overlay.locked],['image',.1,true]);
-  assert.deepEqual(project.elements.slice(2).map(e=>[(e.text||'').split('\n')[0],e.textColor]),[['要点 Key points','#ffffff'],['第一条要点','#ffffff'],['强调 Note','#ffffff']]);
+  assert.deepEqual(project.elements.slice(2).map(e=>[(e.text||'').split('\n')[0],e.textColor]),[['要点 Key points','#ffffff'],['•\u2002第一条要点','#ffffff'],['强调 Note','#ffffff']]);
 });
 
 test('inheritance details: body levels, autofit, caps, showMasterSp, strict percentages and theme picture fills',async()=>{
@@ -343,6 +344,32 @@ test('SVG originals are preferred, bitmaps inside EMF/WMF are recovered and char
   for(const e of [emf,wmf]){assert.equal(e.type,'image');const bmp=Buffer.from(e.src.split(',')[1],'base64');assert.equal(e.src.slice(0,22),'data:image/bmp;base64,');assert.equal(bmp.toString('latin1',0,2),'BM');assert.deepEqual([...bmp.subarray(54,57)],[0x33,0x22,0x11])}
   assert.equal(chartBox.text,'图表（条形图/柱形图）：季度收入\n未还原，请在 PowerPoint 中查看');assert.equal(chartBox.dash,true);
   assert.deepEqual(report,{approximated:2,skipped:0,placeholders:1},'metafile bitmaps count as approximations, charts as placeholders');
+});
+
+test('text from PowerPoint keeps line spacing, underline, bullets, numbering, mixed paragraphs and vertical text',()=>{
+  const {project,report}=importBytes(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-text.pptx'))),find=text=>project.elements.find(e=>(e.text||'').includes(text));
+  const title=find('项目计划'),body=find('普通正文'),step=find('第一步'),sub=find('访谈用户'),warn=find('带下划线');
+  assert.deepEqual([title.type,title.fontWeight,title.textColor,Math.round(title.fontSize)],['text',700,'#1d4ed8',37],'a bold blue title paragraph becomes its own element');
+  assert.deepEqual([body.fontWeight,Math.round(body.fontSize)],[400,21]);assert.ok(title.groupId&&title.groupId===body.groupId&&body.groupId===warn.groupId,'split paragraphs stay grouped');
+  assert.ok(body.y>title.y&&step.y>body.y&&warn.y>step.y,'paragraphs are stacked in order');
+  assert.equal(step.text,'1.\u2002\u2002第一步：调研');assert.equal(sub.text,'\u2003\u2003a)\u2002访谈用户','second-level numbering is indented to its margin');assert.equal(find('第二步').text.slice(0,2),'2.');
+  assert.deepEqual([warn.underline,warn.textColor],[true,'#b91c1c']);
+  const card=project.elements.find(e=>e.fill==='#4338ca');assert.deepEqual([card.shapeKind,card.text],['rect','']);assert.equal(find('核心结论').groupId,card.groupId,'text split off a filled shape is grouped with it');
+  assert.equal(find('一点五倍').lineHeight,1.8,'150% spacing is 1.5 x 1.2 em');assert.equal(find('固定行距').lineHeight,1.875,'30 pt exact spacing over 16 pt text');
+  assert.equal(find('竖\n排').text,'竖\n排\n文\n字','East Asian vertical text stacks its characters');
+  const rotated=find('Rotated text');assert.deepEqual([rotated.type,rotated.rotation,Math.round(rotated.w),Math.round(rotated.h)],['text',90,280,80]);
+  assert.equal(find('Wingdings').text,'➢\u2002\u2002Wingdings 箭头\n✓\u2002\u2002Wingdings 对勾\n•\u2002\u2002圆点','symbol-font bullets map to Unicode');
+  assert.deepEqual(report,{approximated:1,skipped:0});
+});
+
+test('line height and underline survive a FlowSketch export and PowerPoint edits',async()=>{
+  const text={id:'t',type:'text',x:10,y:10,w:400,h:120,rotation:0,opacity:1,visible:true,locked:false,text:'行高与下划线',fontSize:24,fontWeight:400,fontFamily:'HarmonyOS Sans SC',italic:false,underline:true,lineHeight:1.6,textColor:'#172554',fill:'transparent',stroke:'transparent',strokeWidth:0,radius:0,align:'left',vAlign:'top',textOffsetX:0,textOffsetY:0,padding:0,dash:false,shadow:false};
+  const project={version:12,name:'Spacing',canvas:{width:800,height:400,bg:'#ffffff',grid:false,gridSize:20,snap:true,theme:0},groups:[],elements:[text]};
+  const bytes=await exportProject(project),slide=fflate.strFromU8(fflate.unzipSync(bytes)['ppt/slides/slide1.xml']);
+  assert.match(slide,/<a:lnSpc><a:spcPct val="133333"\/><\/a:lnSpc>/);assert.match(slide,/<a:rPr lang="zh-CN" sz="1800" u="sng">/);
+  assert.deepEqual(strip(importBytes(bytes).project.elements[0]),text);
+  const edited=edit(bytes,(files,io)=>io.write('ppt/slides/slide1.xml',io.read('ppt/slides/slide1.xml').replace('val="133333"','val="200000"').replace(' u="sng"','')));
+  const back=importBytes(edited).project.elements[0];assert.deepEqual([back.lineHeight,back.underline],[2.4,false]);
 });
 
 test('multi-slide decks list every page and import only the chosen ones as separate files',async()=>{
