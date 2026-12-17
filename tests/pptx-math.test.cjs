@@ -103,7 +103,7 @@ test('export page loads the converter before the exporter and reports formula fa
 });
 test('importable trial contains seven convertible formulas and one deliberate image fallback',()=>{
   const sample=require('../examples/native-math.json'),formulas=sample.elements.filter(item=>item.type==='formula');
-  assert.equal(sample.version,12);assert.equal(formulas.length,8);
+  assert.equal(sample.version,13);assert.equal(formulas.length,8);
   assert.equal(formulas.filter(item=>convert(item.latex,item)).length,7);
   for(const item of sample.elements)assert.ok(item.x>=0&&item.y>=0&&item.x+item.w<=sample.canvas.width&&item.y+item.h<=sample.canvas.height);
   const normalized=sample.elements.map(item=>({...item}));assert.equal(new Set(normalized.map(item=>item.id)).size,normalized.length);

@@ -1018,7 +1018,7 @@
     if(!canvasMeta||Math.abs(canvasMeta.width-width)>1||Math.abs(canvasMeta.height-height)>1){canvas.width=Math.round(width);canvas.height=Math.round(height)}
     if(bg?.kind==='solid'&&(!canvasMeta||!sameColor(bg.color,canvasMeta.bg)))canvas.bg=css(bg.color);
     const page=deck.slides.length>1?` - 第 ${index+1} 页`:'',name=slideMeta?.project?.name||((options.name||'导入的演示文稿')+page);
-    return{name,report,project:{version:12,name,canvas,elements,groups}};
+    return{name,report,project:{version:13,name,canvas,elements,groups}};
   }
   const importSlides=(deck,indices,options)=>indices.map(index=>importSlide(deck,index,options));
   const api={parseXml,ommlToLatex,hashBytes,inspect,importSlide,importSlides,TAG_NAME};

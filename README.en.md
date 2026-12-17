@@ -128,6 +128,11 @@ Click **“文件” (Files)** in the upper-right corner to open the file list. 
 
 On first use of the new file library, a project saved by an older version in `localStorage` is migrated automatically into an independent file.
 
+**Format version**: the project format is now version 13. Compared with version 12 it only adds two optional text fields, line height (`lineHeight`) and underline (`underline`).
+- JSON, ZIP and library projects of version 12 and earlier, and PPTX files exported by earlier releases, open as before and are upgraded to version 13 without content changes.
+- Version 12 editors can open version 13 files: line height and underline are ignored and shown with the default style; saving there keeps both fields, so they still apply when the file returns to the current editor.
+- When a file from a newer release is imported, the import notice says that new features may not display.
+
 ### PPTX import
 
 Use **“从文件导入” (Import from file)** in the JSON window, or drop a `.pptx` onto the page. Legacy binary `.ppt` files must first be saved as `.pptx` in PowerPoint.
