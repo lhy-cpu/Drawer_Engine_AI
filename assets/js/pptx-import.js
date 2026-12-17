@@ -447,6 +447,10 @@
   const PRESET_KIND=Object.fromEntries(Object.entries(SHAPE_MAP).map(([k,v])=>[v,k]));
   const APPROX_KIND={roundRect:'rect',flowChartProcess:'rect',flowChartAlternateProcess:'rect',flowChartTerminator:'rect',snip1Rect:'rect',snip2SameRect:'rect',round1Rect:'rect',round2SameRect:'rect',plaque:'rect',frame:'rect',flowChartPredefinedProcess:'rect',flowChartDocument:'rect',flowChartDecision:'diamond',flowChartConnector:'ellipse',flowChartInputOutput:'parallelogram',flowChartManualOperation:'trapezoid',flowChartPreparation:'hexagon',octagon:'hexagon',decagon:'hexagon',dodecagon:'hexagon',homePlate:'chevron',star4:'star5',star6:'star5',star7:'star5',star8:'star5',star10:'star5',star12:'star5',mathPlus:'cross',upDownArrow:'arrowBoth',wedgeRectCallout:'rect',wedgeRoundRectCallout:'rect',wedgeEllipseCallout:'ellipse',cloudCallout:'ellipse',cloud:'ellipse',can:'rect',cube:'rect',bevel:'rect',donut:'ellipse',pie:'ellipse',chord:'ellipse',leftBracket:'braceLeft',rightBracket:'braceRight',bracePair:'rect',bracketPair:'rect'};
   const EXACT_APPROX=new Set(['roundRect','flowChartProcess','flowChartDecision','flowChartConnector','flowChartInputOutput']);
+  // FlowSketch draws these presets visibly differently from PowerPoint (measured overlap below 96%), and any adjusted preset
+  // other than a rounded rectangle loses its adjustment; the importer can draw them exactly instead when the user asks.
+  const DEFORMING=new Set(['star5','plus','heart','leftBrace','rightBrace','rightArrow','leftArrow','upArrow','downArrow','leftRightArrow','notchedRightArrow','foldedCorner','hexagon']);
+  const deforms=(prst,geom)=>!!PRESET_KIND[prst]&&(DEFORMING.has(prst)||prst!=='roundRect'&&kids(kid(geom,'a:avLst'),'a:gd').length>0);
   const FLIPPED={arrowRight:'arrowLeft',arrowLeft:'arrowRight',braceLeft:'braceRight',braceRight:'braceLeft'},VFLIPPED={arrowUp:'arrowDown',arrowDown:'arrowUp'};
   const ARROWS={triangle:'triangle',stealth:'stealth',arrow:'open',diamond:'diamond',oval:'circle'};
   const exportedPreset=e=>{const kind=e.shapeKind||'rect';return(kind==='rect'||kind==='roundRect')&&Number(e.radius)>0?'roundRect':SHAPE_MAP[kind]||'rect'};
@@ -561,35 +565,73 @@
   }
   // Freeform (custom geometry) shapes have no FlowSketch counterpart, so they become crisp SVG pictures.
   const fx=x=>+x.toFixed(2);
-  function customSvg(spPr,frame,v,k){
-    const paths=kids(dig(spPr,'a:custGeom','a:pathLst'),'a:path');if(!paths.length||!frame)return null;
-    const w=Math.max(1,frame.w/EMU*k),h=Math.max(1,frame.h/EMU*k),line=v.line.color&&v.line.width>0?v.line:null,sw=line?line.width*k:0,pad=Math.ceil(sw/2)+1;
+  // DrawingML arc angles are visual angles (the ray from the centre) in the path's own coordinate space, where the radii are wR/hR;
+  // convert them to parametric angles there, which then survive the scaling to the shape size.
+  function arcPath(cur,rx,ry,stAng,swAng,wR=rx,hR=ry){
+    const v=a=>a*Math.PI/180,param=a=>Math.atan2((wR||1)*Math.sin(v(a)),(hR||1)*Math.cos(v(a)));
+    const t0=param(stAng);let t1=param(stAng+swAng);
+    if(Math.abs(swAng)>=360)t1=t0+Math.sign(swAng)*2*Math.PI;else{while(swAng>0&&t1<t0)t1+=2*Math.PI;while(swAng<0&&t1>t0)t1-=2*Math.PI}
+    const cx=cur.x-rx*Math.cos(t0),cy=cur.y-ry*Math.sin(t0),steps=Math.max(1,Math.ceil(Math.abs(t1-t0)/Math.PI-1e-9)),at=t=>({x:cx+rx*Math.cos(t),y:cy+ry*Math.sin(t)});let d='',p=cur;
+    for(let i=1;i<=steps;i++){p=at(t0+(t1-t0)*i/steps);d+=`A${fx(rx)} ${fx(ry)} 0 0 ${t1>t0?1:0} ${fx(p.x)} ${fx(p.y)}`}
+    return{d,cur:p,points:Array.from({length:17},(_,i)=>at(t0+(t1-t0)*i/16))};
+  }
+  // Renders path commands ([op, ...numbers] in the path's own coordinate space) as an SVG picture of the shape.
+  function shapeSvg(paths,frame,v,k){
+    if(!paths.length||!frame)return null;
+    const w=Math.max(1,frame.w/EMU*k),h=Math.max(1,frame.h/EMU*k),line=v.line.color&&v.line.width>0?v.line:null,sw=line?line.width*k:0,pad=Math.ceil(sw/2)+1,seen=[];
     const fill=v.fill.kind==='solid'?v.fill:null;let paint='none',defs='';
     if(fill?.svg&&fill.svg.stops.length>1){
       const a=fill.svg.angle*Math.PI/180,cos=Math.cos(a),sin=Math.sin(a),span=(Math.abs(cos)+Math.abs(sin))/2,stops=fill.svg.stops.map(st=>`<stop offset="${fx(st.pos)}" stop-color="${st.color}" stop-opacity="${fx(st.alpha)}"/>`).join('');
       defs=fill.svg.radial?`<radialGradient id="g" cx=".5" cy=".5" r=".71">${stops}</radialGradient>`:`<linearGradient id="g" x1="${fx(.5-cos*span)}" y1="${fx(.5-sin*span)}" x2="${fx(.5+cos*span)}" y2="${fx(.5+sin*span)}">${stops}</linearGradient>`;paint='url(#g)';
-    }else if(fill)paint=hexOf(fill.color)+'" fill-opacity="'+fx(fill.color.alpha);
+    }
+    // 3-D looking presets shade some faces with darken/lighten fill modes, mixed in sRGB as PowerPoint renders them
+    const tone=mode=>{if(!fill)return'none';if(defs&&(!mode||mode==='norm'))return paint;const f={darken:.6,darkenLess:.8,lighten:.6,lightenLess:.8}[mode],c=fill.color;if(!f)return hexOf(c)+'" fill-opacity="'+fx(c.alpha);const rgb=c.rgb.map(x=>Math.round(mode.startsWith('darken')?x*f:x*f+255*(1-f)));return hexOf({rgb})+'" fill-opacity="'+fx(c.alpha)};
     const strokeAttrs=line?` stroke="${hexOf(line.color)}" stroke-opacity="${fx(line.color.alpha)}" stroke-width="${fx(sw)}" stroke-linejoin="round"${line.dash?` stroke-dasharray="${fx(sw*4)} ${fx(sw*3)}"`:''}`:' stroke="none"';
     const body=paths.map(p=>{
-      const sx=w/(num(p.attrs.w)||frame.w),sy=h/(num(p.attrs.h)||frame.h),P=pt=>({x:num(pt?.attrs.x)*sx,y:num(pt?.attrs.y)*sy});let d='',cur={x:0,y:0},start=cur;
-      for(const c of p.children){
-        const pts=kids(c,'a:pt').map(P);
-        if(c.name==='a:moveTo'){cur=start=pts[0];d+=`M${fx(cur.x)} ${fx(cur.y)}`}
-        else if(c.name==='a:lnTo'){cur=pts[0];d+=`L${fx(cur.x)} ${fx(cur.y)}`}
-        else if(c.name==='a:cubicBezTo'&&pts.length===3){cur=pts[2];d+='C'+pts.map(q=>fx(q.x)+' '+fx(q.y)).join(' ')}
-        else if(c.name==='a:quadBezTo'&&pts.length===2){cur=pts[1];d+='Q'+pts.map(q=>fx(q.x)+' '+fx(q.y)).join(' ')}
-        else if(c.name==='a:arcTo'){
-          const rx=num(c.attrs.wR)*sx,ry=num(c.attrs.hR)*sy,st=num(c.attrs.stAng)/60000*Math.PI/180,swing=num(c.attrs.swAng)/60000,cx=cur.x-rx*Math.cos(st),cy=cur.y-ry*Math.sin(st);
-          for(const part of Math.abs(swing)>=360?[swing/2,swing/2]:[swing]){const from=Math.atan2((cur.y-cy)/(ry||1),(cur.x-cx)/(rx||1)),to=from+part*Math.PI/180;cur={x:cx+rx*Math.cos(to),y:cy+ry*Math.sin(to)};d+=`A${fx(rx)} ${fx(ry)} 0 ${Math.abs(part)>180?1:0} ${part>0?1:0} ${fx(cur.x)} ${fx(cur.y)}`}
-        }
-        else if(c.name==='a:close'){d+='Z';cur=start}
+      const sx=w/(p.w||frame.w),sy=h/(p.h||frame.h);let d='',cur={x:0,y:0},start=cur;
+      for(const [op,...a] of p.cmds){
+        const pts=[];for(let i=0;op!=='A'&&i+1<a.length;i+=2)pts.push({x:a[i]*sx,y:a[i+1]*sy});seen.push(...pts);
+        if(op==='M'){cur=start=pts[0];d+=`M${fx(cur.x)} ${fx(cur.y)}`}
+        else if(op==='L'){cur=pts[0];d+=`L${fx(cur.x)} ${fx(cur.y)}`}
+        else if(op==='C'&&pts.length===3){cur=pts[2];d+='C'+pts.map(q=>fx(q.x)+' '+fx(q.y)).join(' ')}
+        else if(op==='Q'&&pts.length===2){cur=pts[1];d+='Q'+pts.map(q=>fx(q.x)+' '+fx(q.y)).join(' ')}
+        else if(op==='A'){const arc=arcPath(cur,a[0]*sx,a[1]*sy,a[2]/60000,a[3]/60000,a[0],a[1]);d+=arc.d;cur=arc.cur;seen.push(...arc.points)}
+        else if(op==='Z'){d+='Z';cur=start}
       }
-      return d?`<path d="${d}" fill-rule="evenodd" fill="${p.attrs.fill==='none'?'none':paint}"${['0','false'].includes(p.attrs.stroke)?' stroke="none"':strokeAttrs}/>`:'';
+      return d?`<path d="${d}" fill-rule="evenodd" fill="${p.fill==='none'?'none':tone(p.fill)}"${p.stroke===false?' stroke="none"':strokeAttrs}/>`:'';
     }).join('');
     if(!body)return null;
     const flip=frame.flipH||frame.flipV?` transform="translate(${frame.flipH?w:0} ${frame.flipV?h:0}) scale(${frame.flipH?-1:1} ${frame.flipV?-1:1})"`:'';
-    const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${fx(w+2*pad)}" height="${fx(h+2*pad)}" viewBox="${-pad} ${-pad} ${fx(w+2*pad)} ${fx(h+2*pad)}">${defs?'<defs>'+defs+'</defs>':''}<g${flip}>${body}</g></svg>`;
-    return{src:'data:image/svg+xml;base64,'+base64(new TextEncoder().encode(svg)),frame:{x:frame.x/EMU*k-pad,y:frame.y/EMU*k-pad,w:w+2*pad,h:h+2*pad,rot:frame.rot}};
+    // callout tails and similar parts reach outside the frame; grow the picture evenly so its centre (the rotation pivot) stays put
+    const px=pad+Math.max(0,...seen.map(p=>Math.max(-p.x,p.x-w))),py=pad+Math.max(0,...seen.map(p=>Math.max(-p.y,p.y-h)));
+    const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${fx(w+2*px)}" height="${fx(h+2*py)}" viewBox="${fx(-px)} ${fx(-py)} ${fx(w+2*px)} ${fx(h+2*py)}">${defs?'<defs>'+defs+'</defs>':''}<g${flip}>${body}</g></svg>`;
+    return{src:'data:image/svg+xml;base64,'+base64(new TextEncoder().encode(svg)),frame:{x:frame.x/EMU*k-px,y:frame.y/EMU*k-py,w:w+2*px,h:h+2*py,rot:frame.rot}};
+  }
+  function customSvg(spPr,frame,v,k){
+    const ops={'a:moveTo':'M','a:lnTo':'L','a:cubicBezTo':'C','a:quadBezTo':'Q','a:close':'Z'};
+    const paths=kids(dig(spPr,'a:custGeom','a:pathLst'),'a:path').map(p=>({w:num(p.attrs.w),h:num(p.attrs.h),fill:p.attrs.fill||'norm',stroke:!['0','false'].includes(p.attrs.stroke),
+      cmds:p.children.map(c=>c.name==='a:arcTo'?['A',num(c.attrs.wR),num(c.attrs.hR),num(c.attrs.stAng),num(c.attrs.swAng)]:ops[c.name]?[ops[c.name],...kids(c,'a:pt').flatMap(pt=>[num(pt.attrs.x),num(pt.attrs.y)])]:null).filter(Boolean)}));
+    return shapeSvg(paths,frame,v,k);
+  }
+  // Preset geometry: evaluate the ECMA-376 guide formulas for this size and adjustment values, then draw the paths.
+  const GUIDE_OPS={'*/':(a,b,c)=>a*b/c,'+-':(a,b,c)=>a+b-c,'+/':(a,b,c)=>(a+b)/c,'?:':(a,b,c)=>a>0?b:c,abs:Math.abs,at2:(a,b)=>Math.atan2(b,a)*180/Math.PI*60000,cat2:(a,b,c)=>a*Math.cos(Math.atan2(c,b)),cos:(a,b)=>a*Math.cos(b/60000*Math.PI/180),
+    max:Math.max,min:Math.min,mod:(a,b,c)=>Math.sqrt(a*a+b*b+c*c),pin:(a,b,c)=>Math.max(a,Math.min(c,b)),sat2:(a,b,c)=>a*Math.sin(Math.atan2(c,b)),sin:(a,b)=>a*Math.sin(b/60000*Math.PI/180),sqrt:a=>Math.sqrt(Math.max(0,a)),tan:(a,b)=>a*Math.tan(b/60000*Math.PI/180),val:a=>a};
+  function presetGuides(def,w,h,avLst){
+    const g={w,h,l:0,t:0,r:w,b:h,hc:w/2,vc:h/2,ls:Math.max(w,h),ss:Math.min(w,h),cd2:10800000,cd4:5400000,cd8:2700000,'3cd4':16200000,'3cd8':8100000,'5cd8':13500000,'7cd8':18900000};
+    for(const n of [2,3,4,5,6,8,10,12,16,32]){g['wd'+n]=w/n;g['hd'+n]=h/n;g['ssd'+n]=g.ss/n}
+    const arg=x=>x in g?g[x]:Number(x)||0,run=f=>{const [op,...a]=String(f).trim().split(/\s+/);return(GUIDE_OPS[op]||GUIDE_OPS.val)(...a.map(arg))};
+    const overrides=Object.fromEntries(kids(avLst,'a:gd').map(gd=>[gd.attrs.name,gd.attrs.fmla]));
+    for(const [name,f] of def[0])g[name]=run(overrides[name]||f);
+    for(const [name,f] of def[1])g[name]=run(f);
+    return g;
+  }
+  function presetSvg(prst,geom,frame,v,k){
+    const def=global.FlowSketchPptxShapes?.[prst];if(!def||!frame)return null;
+    const g=presetGuides(def,frame.w,frame.h,kid(geom,'a:avLst')),val=x=>x in g?g[x]:Number(x)||0;
+    const paths=def[3].map(([o,cmds])=>({w:o.w,h:o.h,fill:o.f||'norm',stroke:o.s!==0,cmds:cmds.split(';').filter(Boolean).map(c=>{const [op,...a]=c.split(' ');return[op,...a.map(val)]})}));
+    const svg=shapeSvg(paths,frame,v,k);if(!svg)return null;
+    const [l,t,r,b]=(def[2]||['l','t','r','b']).map(val);
+    return{...svg,text:{l:(frame.flipH?frame.w-r:l)/EMU*k,t:(frame.flipV?frame.h-b:t)/EMU*k,w:Math.max(1,(r-l)/EMU*k),h:Math.max(1,(b-t)/EMU*k)}};
   }
   function placeholderChain(ctx,ph){
     const layout=placeholderIn(ctx.layout,ph,true)||placeholderIn(ctx.layout,ph,false),layoutPh=layout&&dig(nvOf(layout),'p:nvPr','p:ph');
@@ -687,10 +729,17 @@
     const out=[];
     const hasText=!!(t&&t.text.trim()),plainBox=v.fill.kind!=='solid'&&!(v.line.color&&v.line.width>0);
     if(v.fill.kind==='image')out.push(imageElement(fresh(),f,v.fill.rels?{...ctx,rels:v.fill.rels}:ctx,v.fill.node,report));
-    else if(path){const svg=customSvg(spPr,mapFrame(entry.chain,readXfrm(dig(spPr,'a:xfrm'))||frameEmu),v,k);if(svg)out.push({...element(fresh(),'image',svg.frame),src:svg.src,fit:'contain',crop:null,flipX:false,flipY:false,transparentColor:null,colorTolerance:24,text:''});else report.approximated++}
+    let textFrame=f;
+    const picture=svg=>out.push({...element(fresh(),'image',svg.frame),src:svg.src,fit:'contain',crop:null,flipX:false,flipY:false,transparentColor:null,colorTolerance:24,text:''});
+    if(v.fill.kind!=='image'&&path){const svg=customSvg(spPr,mapFrame(entry.chain,readXfrm(dig(spPr,'a:xfrm'))||frameEmu),v,k);if(svg)picture(svg);else report.approximated++}
+    else if(v.fill.kind!=='image'&&prst&&(!PRESET_KIND[prst]&&!EXACT_APPROX.has(prst)||ctx.exactShapes&&deforms(prst,geom))){
+      const svg=presetSvg(prst,geom,frameEmu,v,k);
+      if(svg){picture(svg);const box=svg.text,cx=f.x+box.l+box.w/2-f.w/2,cy=f.y+box.t+box.h/2-f.h/2,a=(f.rot||0)*Math.PI/180,ox=f.x+f.w/2,oy=f.y+f.h/2,dx=cx-f.x,dy=cy-f.y;textFrame={x:ox+dx*Math.cos(a)-dy*Math.sin(a)-box.w/2,y:oy+dx*Math.sin(a)+dy*Math.cos(a)-box.h/2,w:box.w,h:box.h,rot:f.rot}}
+      else report.approximated++;
+    }
     if(out.length&&!hasText)return out;
-    if(!path&&prst&&!PRESET_KIND[prst]&&!EXACT_APPROX.has(prst)||v.fill.approx)report.approximated++;
-    const e=element(fresh(),hasText&&(out.length||plainBox&&(on(kid(nv,'p:cNvSpPr')?.attrs.txBox)||!prst||prst==='rect'))?'text':'basicShape',f);
+    if(v.fill.approx)report.approximated++;
+    const e=element(fresh(),hasText&&(out.length||plainBox&&(on(kid(nv,'p:cNvSpPr')?.attrs.txBox)||!prst||prst==='rect'))?'text':'basicShape',out.length?textFrame:f);
     applyText(e,t,k);if(!out.length)applyPaint(e,v,k);
     if(e.type==='basicShape'){
       let kind=PRESET_KIND[prst]||APPROX_KIND[prst]||'rect';
@@ -701,8 +750,9 @@
       else if(prst==='flowChartTerminator')e.radius=min/2;
     }else Object.assign(e,{fill:'transparent',stroke:'transparent',strokeWidth:0,shadow:!!v.shadow});
     if(!hasText&&t)e.text='';
+    if(out.length&&hasText){out.forEach(m=>{m.bundle=true});e.bundle=true}
     if(hasText&&!f.rot&&!t.math.length&&mixedParagraphs(t)){
-      const parts=paragraphElements(t,f,k,fresh),members=e.type==='text'?parts:[Object.assign(e,{text:''}),...parts];
+      const parts=paragraphElements(t,out.length?textFrame:f,k,fresh),members=e.type==='text'?parts:[Object.assign(e,{text:''}),...parts];
       members.forEach(m=>{m.bundle=true});out.push(...members);return out;
     }
     if(hasText&&t.vert&&t.vert!=='horz'){const made=verticalText(e,t,k,fresh,report);if(made.length>1)made.forEach(m=>{m.bundle=true});out.push(...made);return out}
@@ -894,14 +944,15 @@
     const app=pkg.xml(pkg.relOfType('','/extended-properties')||'docProps/app.xml'),deck={pkg,pres,presPath,cx:num(size?.attrs.cx,12192000),cy:num(size?.attrs.cy,6858000),slides,legacyFlowSketch:textOf(kid(app,'Application')).trim()==='FlowSketch'};
     deck.info=slides.map((path,index)=>{
       const ctx=slideContext(pkg,path,pres),meta=readTags(ctx,dig(ctx.slide,'p:cSld','p:custDataLst')).find(m=>m.role==='slide'),entries=collect(dig(ctx.slide,'p:cSld','p:spTree'),{skipped:0});
-      let title='',heading='',count=0;
+      let title='',heading='',count=0,deforming=0;
       for(const entry of entries){
         const nv=nvOf(entry.node),tag=readTags(ctx,dig(nv,'p:nvPr','p:custDataLst'))[0];if(!tag||tag.role==='element')count++;
+        const geom=dig(entry.node,'p:spPr','a:prstGeom');if(!meta&&entry.node.name==='p:sp'&&geom&&deforms(geom.attrs.prst,geom))deforming++;
         const type=dig(nv,'p:nvPr','p:ph')?.attrs.type,body=readText(kid(entry.node,'p:txBody'),ctx,entry.node),text=body&&!body.math.length?body.text.trim().split('\n')[0].slice(0,80):'';
         if(!text)continue;if(!title)title=text;if(!heading&&(type==='title'||type==='ctrTitle'))heading=text;
       }
       const template=meta||deck.legacyFlowSketch?{graphics:0,background:false,theme:false}:templateInfo(ctx);
-      return{index,hidden:ctx.slide.attrs.show==='0',title:heading||title,count,flowsketch:!!meta,name:meta?.project?.name||null,template:{...template,used:template.graphics>0||template.background||template.theme}};
+      return{index,hidden:ctx.slide.attrs.show==='0',title:heading||title,count,flowsketch:!!meta,name:meta?.project?.name||null,template:{...template,used:template.graphics>0||template.background||template.theme},shapes:{deforming}};
     });
     return deck;
   }
@@ -912,7 +963,7 @@
     }
   }
   function importSlide(deck,index,options={}){
-    const pkg=deck.pkg,ctx=slideContext(pkg,deck.slides[index],deck.pres),report={approximated:0,skipped:0};ctx.slideNumber=index+1;ctx.presPath=deck.presPath;
+    const pkg=deck.pkg,ctx=slideContext(pkg,deck.slides[index],deck.pres),report={approximated:0,skipped:0};ctx.slideNumber=index+1;ctx.presPath=deck.presPath;ctx.exactShapes=!!options.exactShapes;
     const slideMeta=readTags(ctx,dig(ctx.slide,'p:cSld','p:custDataLst')).find(m=>m.role==='slide')||null,canvasMeta=slideMeta?.project?.canvas||null;
     // FlowSketch exports made before element tags existed wrote one point per canvas pixel.
     if(!slideMeta&&deck.legacyFlowSketch)ctx.pxPerPt=1;

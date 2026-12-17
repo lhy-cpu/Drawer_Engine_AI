@@ -3,6 +3,8 @@ const test=require('node:test'),assert=require('node:assert/strict'),fs=require(
 const fflate=require('../assets/vendor/fflate.min.js'),katex=require('../assets/vendor/katex.min.js'),paint=require('../assets/js/connector-paint.js'),mathExport=require('../assets/js/pptx-math.js');
 globalThis.fflate=fflate;globalThis.katex=katex;
 const importer=require('../assets/js/pptx-import.js'),fixtures=require('./fixtures/pptx-projects.cjs');
+require('../assets/js/pptx-shapes.js');
+require('../assets/js/image-editor.js');const images=globalThis.FlowSketchImages;
 const html=fs.readFileSync(path.join(__dirname,'../index.html'),'utf8');
 const exporterContext={window:{fflate},Uint8Array};vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../assets/vendor/flowsketch-pptx.js'),'utf8'),exporterContext);
 globalThis.FlowSketchPptx=exporterContext.window.FlowSketchPptx;
@@ -24,7 +26,7 @@ async function exportProject(project,groupMode='preserve-groups'){
   project=JSON.parse(JSON.stringify(project));
   const nodes=project.elements.filter(e=>e.type==='formula').map(e=>({dataset:{id:e.id},querySelector:()=>mathNode(e.latex,e.displayMode!==false)})),raster='data:image/png;base64,'+png(80,120,220).toString('base64');
   const context={project,normalizedFromVersion:12,Uint8Array,canvas:{querySelectorAll:()=>nodes},clamp:(v,a,b)=>Math.max(a,Math.min(b,v)),el:id=>project.elements.find(e=>e.id===id),
-    window:{fflate,FlowSketchConnectorPaint:paint,FlowSketchPptxMath:mathExport,FlowSketchPptxImport:importer,FlowSketchImages:{rasterize:async()=>raster}},
+    window:{fflate,FlowSketchConnectorPaint:paint,FlowSketchPptxMath:mathExport,FlowSketchPptxImport:importer,FlowSketchImages:{...images,ensureSourceSize:async e=>{if(!e.imageWidth){e.imageWidth=240;e.imageHeight=120}},rasterize:async()=>raster}},
     dataUrlBytes:url=>{const [head,data]=String(url).split(',');return{mime:head.match(/^data:([^;,]+)/)[1],bytes:new Uint8Array(Buffer.from(data,'base64'))}},
     pngBlobOfElement:async()=>({arrayBuffer:async()=>new Uint8Array(png(255,255,255)).buffer})};
   const pick=(a,b)=>html.slice(html.indexOf(a),html.indexOf(b));
@@ -115,7 +117,7 @@ test('PowerPoint-authored Office Math structures become editable LaTeX',()=>{
 
 test('a FlowSketch deck saved by PowerPoint keeps tags, rewritten math letters and the edits made there',()=>{
   const bytes=fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-saved-formulas.pptx')),deck=importer.inspect(bytes),result=importer.importSlide(deck,0,{name:'x'});
-  assert.deepEqual(deck.info,[{index:0,hidden:false,title:'PowerPoint 里改过的文字',count:5,flowsketch:true,name:'公式',template:{graphics:0,background:false,theme:false,used:false}}],'FlowSketch decks never ask about templates');
+  assert.deepEqual(deck.info,[{index:0,hidden:false,title:'PowerPoint 里改过的文字',count:5,flowsketch:true,name:'公式',template:{graphics:0,background:false,theme:false,used:false},shapes:{deforming:0}}],'FlowSketch decks never ask about templates');
   assert.match(fflate.strFromU8(fflate.unzipSync(bytes)['ppt/slides/slide1.xml']),/𝑥/,'PowerPoint stored math italic letters');
   const byId=Object.fromEntries(result.project.elements.map(e=>[e.id,e]));
   for(const id of ['f2','f3','f4','hidden1'])assert.deepEqual(strip(byId[id]),formulaProject.elements.find(e=>e.id===id),id);
@@ -372,6 +374,41 @@ test('line height and underline survive a FlowSketch export and PowerPoint edits
   const back=importBytes(edited).project.elements[0];assert.deepEqual([back.lineHeight,back.underline],[2.4,false]);
 });
 
+test('every PowerPoint preset shape imports exactly: FlowSketch shapes stay editable, the rest become SVG geometry',()=>{
+  const deck=importer.inspect(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-preset-shapes.pptx')));let pictures=0,editable=0;
+  for(let i=0;i<deck.slides.length;i++){
+    const {project,report}=importer.importSlide(deck,i,{name:'shapes'});assert.deepEqual(report,{approximated:0,skipped:0});
+    for(const e of project.elements){
+      if(e.type==='image'){pictures++;const svg=Buffer.from(e.src.split(',')[1],'base64').toString();assert.doesNotMatch(svg,/NaN|Infinity|undefined/);assert.match(svg,/<path d="M/)}
+      else if(e.type==='basicShape')editable++;
+    }
+  }
+  assert.equal(pictures,149);assert.equal(editable,27);
+});
+
+test('shapes FlowSketch draws differently can be imported exactly when the user asks',()=>{
+  const deck=importer.inspect(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-preset-shapes.pptx')));
+  assert.equal(deck.info.reduce((sum,slide)=>sum+slide.shapes.deforming,0),13,'the import window counts shapes that would change shape');
+  const count=exactShapes=>deck.slides.map((_,i)=>importer.importSlide(deck,i,{name:'shapes',exactShapes}).project.elements).flat().reduce((c,e)=>{c[e.type]=(c[e.type]||0)+1;return c},{});
+  assert.deepEqual([count(false).image,count(false).basicShape],[149,27]);assert.deepEqual([count(true).image,count(true).basicShape],[162,14]);
+  const adjusted=edit(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-shape-adjustments.pptx')),(files,io)=>io.write('ppt/slides/slide1.xml',io.read('ppt/slides/slide1.xml').replace('prst="octagon">','prst="triangle">')));
+  assert.equal(importer.inspect(adjusted).info[0].shapes.deforming,1,'an adjusted FlowSketch shape (the triangle with a moved apex) also counts');
+});
+
+test('preset adjustments, flips, rotation, overflowing callout tails and text boxes follow PowerPoint',()=>{
+  const bytes=fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-shape-adjustments.pptx')),{project,report}=importBytes(bytes),find=t=>project.elements.find(e=>e.text===t);
+  assert.deepEqual(report,{approximated:0,skipped:0});
+  const callout=find('标注文字'),tail=project.elements.find(e=>e.type==='image'&&e.groupId===callout.groupId);
+  assert.ok(tail.y+tail.h>60+140+50&&tail.y<60-50,'the picture grows to include the tail below the frame');
+  assert.ok(Math.abs(tail.x+tail.w/2-(60+130))<.01&&Math.abs(tail.y+tail.h/2-(60+70))<.01,'it grows evenly so the rotation pivot is unchanged');
+  const can=find('圆柱文字区');assert.ok(can.y>330+30&&can.y+can.h<=330+220,'text sits in the cylinder body below the lid');
+  const star=find('旋转');assert.equal(star.rotation,20);
+  const blockArc=project.elements.filter(e=>e.type==='image')[3],svg=Buffer.from(blockArc.src.split(',')[1],'base64').toString();assert.match(svg,/A\d/,'arcs are drawn as SVG arcs');
+  const lid=Buffer.from(project.elements.find(e=>e.type==='image'&&e.groupId===can.groupId).src.split(',')[1],'base64').toString();assert.match(lid,/fill="#f9c56d"/,'lighten fill mode mixed in sRGB');
+  const shapes=global.FlowSketchPptxShapes;delete global.FlowSketchPptxShapes;
+  try{const fallback=importBytes(bytes);assert.ok(fallback.report.approximated>=8,'without the shape library presets fall back to approximations')}finally{global.FlowSketchPptxShapes=shapes}
+});
+
 test('multi-slide decks list every page and import only the chosen ones as separate files',async()=>{
   const first=fflate.unzipSync(await exportProject(fixtures.shapes)),second=fflate.unzipSync(await exportProject(formulaProject)),files={...first};
   let pres=fflate.strFromU8(files['ppt/presentation.xml']),rels=fflate.strFromU8(files['ppt/_rels/presentation.xml.rels']),types=fflate.strFromU8(files['[Content_Types].xml']);
@@ -399,7 +436,8 @@ test('the editor loads the importer, accepts PPTX in the picker and drop zone an
   assert.ok(at('assets/vendor/flowsketch-pptx.js')<at('assets/js/pptx-import.js')&&at('assets/js/pptx-import.js')<html.indexOf('<script>\n'));
   assert.match(html,/<input id="jsonInput" type="file" accept="[^"]*\.pptx[^"]*"/);
   assert.match(html,/projectFiles=all\.filter\([^;]*isPptxFile\(file\)\|\|isLegacyPpt\(file\)\)/);
-  assert.match(html,/deck\.slides\.length>1\|\|deck\.info\.some\(slide=>slide\.template\.used\)\?await choosePptxSlides\(file\.name,deck\.info\)/);
+  assert.match(html,/deck\.slides\.length>1\|\|deck\.info\.some\(slide=>slide\.template\.used\|\|slide\.shapes\.deforming\)\?await choosePptxSlides\(file\.name,deck\.info\)/);
+  assert.match(html,/name="pptxShapeMode" value="exact"/);
   assert.match(html,/之后从 FlowSketch 再导出 PPTX 时，不会保留原来的母版、版式和主题。/);assert.match(html,/id="pptxMasterGraphics" checked/);
   assert.match(html,/暂不支持旧版 \.ppt，请在 PowerPoint 中另存为 \.pptx 后再导入/);
   assert.match(html,/let items=file\.items\|\|parseImportedPayload\(/);
