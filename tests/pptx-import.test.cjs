@@ -115,7 +115,7 @@ test('PowerPoint-authored Office Math structures become editable LaTeX',()=>{
 
 test('a FlowSketch deck saved by PowerPoint keeps tags, rewritten math letters and the edits made there',()=>{
   const bytes=fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-saved-formulas.pptx')),deck=importer.inspect(bytes),result=importer.importSlide(deck,0,{name:'x'});
-  assert.deepEqual(deck.info,[{index:0,hidden:false,title:'PowerPoint 里改过的文字',count:5,flowsketch:true,name:'公式'}]);
+  assert.deepEqual(deck.info,[{index:0,hidden:false,title:'PowerPoint 里改过的文字',count:5,flowsketch:true,name:'公式',template:{graphics:0,background:false,theme:false,used:false}}],'FlowSketch decks never ask about templates');
   assert.match(fflate.strFromU8(fflate.unzipSync(bytes)['ppt/slides/slide1.xml']),/𝑥/,'PowerPoint stored math italic letters');
   const byId=Object.fromEntries(result.project.elements.map(e=>[e.id,e]));
   for(const id of ['f2','f3','f4','hidden1'])assert.deepEqual(strip(byId[id]),formulaProject.elements.find(e=>e.id===id),id);
@@ -190,6 +190,70 @@ test('text and formula sizes use the same 0.75 pt per pixel scale as shapes, whi
   assert.equal(importBytes(resaved).project.elements[0].fontSize,32,'other producers use the visual scale');
 });
 
+test('PowerPoint themes: master text styles, placeholder inheritance, locked master graphics and freeform shapes',()=>{
+  const deck=importer.inspect(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-theme-facet.pptx')));
+  assert.deepEqual(deck.info.map(slide=>slide.template),Array(3).fill({graphics:10,background:false,theme:true,used:true}));
+  const [title,body,empty]=importer.importSlides(deck,[0,1,2],{name:'Facet',masterGraphics:true});
+  const master=title.project.groups.find(g=>g.name==='母版'),members=title.project.elements.filter(e=>e.groupId===master.id);
+  assert.equal(members.length,8);assert.ok(members.every(e=>e.locked));
+  assert.deepEqual(title.project.elements.slice(0,10).map(e=>e.locked),Array(10).fill(true),'master graphics sit below the slide content');
+  const freeforms=members.filter(e=>e.type==='image');assert.equal(freeforms.length,5);
+  for(const e of freeforms){assert.match(e.src,/^data:image\/svg\+xml;base64,/);assert.match(Buffer.from(e.src.split(',')[1],'base64').toString(),/<path d="M[^"]+" fill-rule="evenodd" fill="#[0-9a-f]{6}"/)}
+  const heading=title.project.elements.find(e=>e.text==='季度汇报 Quarterly Review'),subtitle=title.project.elements.find(e=>e.text==='副标题 Subtitle');
+  assert.deepEqual([heading.textColor,heading.fontSize,heading.fontFamily,heading.align],['#90c226',72,'Trebuchet MS','right'],'title style comes from the layout placeholder and the master title style');
+  assert.deepEqual([subtitle.textColor,subtitle.fontSize],['#808080',24]);
+  const bullets=body.project.elements.find(e=>(e.text||'').startsWith('第一条要点'));assert.deepEqual([bullets.textColor,bullets.fontSize],['#404040',24],'body text uses the master body style');
+  assert.deepEqual(body.project.elements.find(e=>e.text==='强调 Note').fill,'#90c226');
+  assert.ok(empty.project.elements.every(e=>e.locked),'an unfilled title placeholder is not imported');
+  assert.deepEqual(empty.report,{approximated:0,skipped:0});
+  const plain=importer.importSlide(deck,1,{name:'Facet',masterGraphics:false});
+  assert.equal(plain.project.groups.length,0);assert.ok(plain.project.elements.every(e=>!e.locked));assert.equal(plain.project.elements.length,3);
+});
+
+test('theme backgrounds become locked four-corner gradients and translucent master pictures keep their opacity',()=>{
+  const deck=importer.inspect(fs.readFileSync(path.join(__dirname,'fixtures/powerpoint-theme-berlin.pptx')));
+  assert.deepEqual(deck.info[1].template,{graphics:1,background:true,theme:true,used:true});
+  const {project}=importer.importSlide(deck,1,{name:'Berlin'}),[background,overlay]=project.elements;
+  assert.deepEqual([background.type,background.colorMode,background.locked,background.w,background.h],['basicShape','gradient',true,1280,720]);
+  assert.deepEqual(background.gradientColors,{tl:'#f78925',tr:'#cf3f09',bl:'#d7460a',br:'#680d00'},'tint and shade are applied in linear RGB like PowerPoint');
+  assert.equal(project.canvas.bg,background.fill);
+  assert.deepEqual([overlay.type,overlay.opacity,overlay.locked],['image',.1,true]);
+  assert.deepEqual(project.elements.slice(2).map(e=>[(e.text||'').split('\n')[0],e.textColor]),[['要点 Key points','#ffffff'],['第一条要点','#ffffff'],['强调 Note','#ffffff']]);
+});
+
+test('inheritance details: body levels, autofit, caps, showMasterSp, strict percentages and theme picture fills',async()=>{
+  const base=fflate.unzipSync(await globalThis.FlowSketchPptx.generate({name:'Inherit',width:1280,height:720,items:[],media:[]})),files={...base};
+  files['docProps/app.xml']=fflate.strToU8(fflate.strFromU8(base['docProps/app.xml']).replace('<Application>FlowSketch</Application>','<Application>Microsoft Macintosh PowerPoint</Application>'));
+  const P='xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
+  const box=(id,body,extra='')=>`<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="T${id}"/><p:cNvSpPr txBox="1"/><p:nvPr${extra}/></p:nvSpPr><p:spPr><a:xfrm><a:off x="${id*952500}" y="0"/><a:ext cx="1905000" cy="476250"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody>${body}</p:txBody></p:sp>`;
+  const tree=[
+    box(2,'<a:bodyPr><a:normAutofit fontScale="50%"/></a:bodyPr><a:p><a:r><a:rPr sz="4000"><a:solidFill><a:srgbClr val="FF0000"><a:alpha val="50%"/></a:srgbClr></a:solidFill></a:rPr><a:t>Strict</a:t></a:r></a:p>'),
+    box(3,'<a:bodyPr><a:normAutofit/></a:bodyPr><a:p><a:r><a:rPr sz="6000"/><a:t>这段文字放不下这个小框，所以要缩小</a:t></a:r></a:p>'),
+    box(4,'<a:bodyPr/><a:p><a:r><a:rPr cap="all"/><a:t>caps text</a:t></a:r></a:p>'),
+    box(5,'<a:bodyPr/><a:p><a:pPr lvl="1"/><a:r><a:t>second level</a:t></a:r></a:p>')
+  ].join('');
+  files['ppt/slides/slide1.xml']=fflate.strToU8(`<?xml version="1.0" encoding="UTF-8"?><p:sld ${P}><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>${tree}</p:spTree></p:cSld></p:sld>`);
+  let master=fflate.strFromU8(base['ppt/slideMasters/slideMaster1.xml']);
+  master=master.replace('<p:cSld>','<p:cSld><p:bg><p:bgRef idx="1003"><a:schemeClr val="accent1"/></p:bgRef></p:bg>').replace('</p:spTree>','<p:sp><p:nvSpPr><p:cNvPr id="9" name="Logo"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="952500" cy="476250"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:solidFill><a:srgbClr val="00FF00"/></a:solidFill></p:spPr></p:sp></p:spTree>')
+    .replace('<p:otherStyle/>','<p:otherStyle><a:lvl1pPr><a:defRPr sz="1500"><a:solidFill><a:srgbClr val="123456"/></a:solidFill></a:defRPr></a:lvl1pPr><a:lvl2pPr><a:defRPr sz="3000"/></a:lvl2pPr></p:otherStyle>');
+  files['ppt/slideMasters/slideMaster1.xml']=fflate.strToU8(master);
+  let theme=fflate.strFromU8(base['ppt/theme/theme1.xml']);
+  theme=theme.replace(/(<a:bgFillStyleLst>(?:<a:solidFill>.*?<\/a:solidFill>){2})<a:solidFill>.*?<\/a:solidFill>/,'$1<a:blipFill><a:blip r:embed="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/><a:stretch><a:fillRect/></a:stretch></a:blipFill>');
+  files['ppt/theme/theme1.xml']=fflate.strToU8(theme);
+  files['ppt/theme/_rels/theme1.xml.rels']=fflate.strToU8('<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/bg.png"/></Relationships>');
+  files['ppt/media/bg.png']=new Uint8Array(png(9,8,7));
+  const bytes=fflate.zipSync(files),result=importBytes(bytes),els=result.project.elements;
+  assert.equal(els[0].src,'data:image/png;base64,'+png(9,8,7).toString('base64'),'bgRef pictures resolve against the theme part');
+  assert.deepEqual([els[1].fill,els[1].locked],['#00ff00',true],'master graphics are imported');
+  const [strict,shrink,caps,level]=els.slice(2);
+  assert.ok(Math.abs(strict.fontSize-40*4/3*.5)<1e-9,'a saved fontScale applies');assert.equal(strict.textColor,'#ff000080','strict percentages');
+  assert.ok(shrink.fontSize<80*.6,'normAutofit without a saved scale shrinks overflowing text');
+  assert.deepEqual([caps.text,caps.textColor,caps.fontSize],['CAPS TEXT','#123456',20],'all caps, master other-text style');
+  assert.equal(level.fontSize,40,'paragraph levels pick the matching level style');
+  const hidden=edit(bytes,(f,io)=>io.write('ppt/slides/slide1.xml',io.read('ppt/slides/slide1.xml').replace('<p:sld ','<p:sld showMasterSp="0" ')));
+  assert.ok(!importBytes(hidden).project.elements.some(e=>e.fill==='#00ff00'),'showMasterSp="0" hides master graphics');
+});
+
 test('generic connectors, groups, pictures, tables, math boxes and unsupported frames get basic support',async()=>{
   const base=fflate.unzipSync(await globalThis.FlowSketchPptx.generate({name:'Generic',width:1280,height:720,items:[],media:[]}));
   const P='xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"';
@@ -254,7 +318,8 @@ test('the editor loads the importer, accepts PPTX in the picker and drop zone an
   assert.ok(at('assets/vendor/flowsketch-pptx.js')<at('assets/js/pptx-import.js')&&at('assets/js/pptx-import.js')<html.indexOf('<script>\n'));
   assert.match(html,/<input id="jsonInput" type="file" accept="[^"]*\.pptx[^"]*"/);
   assert.match(html,/projectFiles=all\.filter\([^;]*isPptxFile\(file\)\|\|isLegacyPpt\(file\)\)/);
-  assert.match(html,/let indices=deck\.slides\.length>1\?await choosePptxSlides\(file\.name,deck\.info\):\[0\]/);
+  assert.match(html,/deck\.slides\.length>1\|\|deck\.info\.some\(slide=>slide\.template\.used\)\?await choosePptxSlides\(file\.name,deck\.info\)/);
+  assert.match(html,/之后从 FlowSketch 再导出 PPTX 时，不会保留原来的母版、版式和主题。/);assert.match(html,/id="pptxMasterGraphics" checked/);
   assert.match(html,/暂不支持旧版 \.ppt，请在 PowerPoint 中另存为 \.pptx 后再导入/);
   assert.match(html,/let items=file\.items\|\|parseImportedPayload\(/);
 });

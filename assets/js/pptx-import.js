@@ -44,6 +44,8 @@
   const dig=(n,...names)=>names.reduce((x,name)=>kid(x,name),n);
   const num=(v,d=0)=>{const x=Number(v);return v!=null&&v!==''&&Number.isFinite(x)?x:d};
   const on=v=>v==='1'||v==='true'||v==='on';
+  // Strict OOXML writes percentages as "50%" instead of 50000.
+  const pct=(v,d=0)=>typeof v==='string'&&v.trim().endsWith('%')?num(parseFloat(v)*1000,d):num(v,d);
   const textOf=n=>n?n.text+n.children.map(textOf).join(''):'';
   const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
   // Markup-compatibility: take the first Choice whose namespaces we understand, otherwise the Fallback.
@@ -96,7 +98,7 @@
   const hexRgb=h=>{const s=String(h||'000000').replace(/^#/,'');return /^[\da-f]{6}$/i.test(s)?[0,2,4].map(i=>parseInt(s.slice(i,i+2),16)):[0,0,0]};
   function rgbHsl([r,g,b]){r/=255;g/=255;b/=255;const max=Math.max(r,g,b),min=Math.min(r,g,b),l=(max+min)/2;if(max===min)return[0,0,l];const d=max-min,s=l>.5?d/(2-max-min):d/(max+min);let h=max===r?(g-b)/d+(g<b?6:0):max===g?(b-r)/d+2:(r-g)/d+4;return[h*60,s,l]}
   function hslRgb(h,s,l){h=((h%360)+360)%360;const c=(1-Math.abs(2*l-1))*s,x=c*(1-Math.abs((h/60)%2-1)),m=l-c/2,[r,g,b]=h<60?[c,x,0]:h<120?[x,c,0]:h<180?[0,c,x]:h<240?[0,x,c]:h<300?[x,0,c]:[c,0,x];return[r,g,b].map(v=>(v+m)*255)}
-  const linearToSrgb=v=>255*(v<=.0031308?12.92*v:1.055*Math.pow(v,1/2.4)-.055);
+  const linearToSrgb=v=>255*(v<=.0031308?12.92*v:1.055*Math.pow(clamp(v,0,1),1/2.4)-.055),srgbToLinear=x=>{const c=x/255;return c<=.04045?c/12.92:Math.pow((c+.055)/1.055,2.4)};
   function readColor(container,ctx,ph){
     const c=container&&(COLOR_TAGS.has(container.name)?container:container.children.find(x=>COLOR_TAGS.has(x.name)));if(!c)return null;
     let rgb,alpha=1;
@@ -111,11 +113,12 @@
       else{v=ctx.map[v]||v;const base=ctx.scheme[v]?readColor(ctx.scheme[v],ctx):null;rgb=base?base.rgb:hexRgb({dk1:'000000',lt1:'ffffff',dk2:'44546a',lt2:'e7e6e6',accent1:'4472c4',accent2:'ed7d31',accent3:'a5a5a5',accent4:'ffc000',accent5:'5b9bd5',accent6:'70ad47',hlink:'0563c1',folHlink:'954f72'}[v]||'000000')}
     }
     for(const t of c.children){
-      const v=num(t.attrs.val)/100000;
+      const v=pct(t.attrs.val)/100000;
       switch(t.name){
         case 'a:alpha':alpha=v;break;case 'a:alphaMod':alpha*=v;break;case 'a:alphaOff':alpha+=v;break;
-        case 'a:tint':rgb=rgb.map(x=>x*v+255*(1-v));break;
-        case 'a:shade':rgb=rgb.map(x=>x*v);break;
+        // Office applies tint and shade in linear RGB; doing it on sRGB values shifts themed gradients noticeably.
+        case 'a:tint':rgb=rgb.map(x=>linearToSrgb(srgbToLinear(x)*v+(1-v)));break;
+        case 'a:shade':rgb=rgb.map(x=>linearToSrgb(srgbToLinear(x)*v));break;
         case 'a:inv':rgb=rgb.map(x=>255-x);break;
         case 'a:gray':{const g=.3*rgb[0]+.59*rgb[1]+.11*rgb[2];rgb=[g,g,g];break}
         case 'a:lumMod':case 'a:lumOff':case 'a:satMod':case 'a:satOff':case 'a:hueMod':case 'a:hueOff':{
@@ -148,12 +151,23 @@
     for(const c of parent?.children||[]){
       if(c.name==='a:noFill')return{kind:'none'};
       if(c.name==='a:solidFill'){const col=readColor(c,ctx,ph);return col&&col.alpha>0?{kind:'solid',color:col}:{kind:'none'}}
-      if(c.name==='a:gradFill'){const stops=kids(kid(c,'a:gsLst'),'a:gs').map(g=>readColor(g,ctx,ph)).filter(Boolean);return stops.length?{kind:'solid',color:average(stops),approx:true}:{kind:'none'}}
+      if(c.name==='a:gradFill')return readGradient(c,ctx,ph);
       if(c.name==='a:pattFill'){const col=readColor(kid(c,'a:fgClr'),ctx,ph);return col?{kind:'solid',color:col,approx:true}:{kind:'none'}}
       if(c.name==='a:blipFill')return{kind:'image',node:c};
       if(c.name==='a:grpFill')return{kind:'none',approx:true};
     }
     return null;
+  }
+  // Linear gradients map onto FlowSketch's four-corner gradient by sampling the stops at each corner; other paths keep the average colour.
+  function readGradient(g,ctx,ph){
+    const stops=kids(kid(g,'a:gsLst'),'a:gs').map(gs=>({pos:clamp(pct(gs.attrs.pos)/100000,0,1),color:readColor(gs,ctx,ph)})).filter(st=>st.color).sort((a,b)=>a.pos-b.pos);
+    if(!stops.length)return{kind:'none'};
+    const color=average(stops.map(st=>st.color)),lin=kid(g,'a:lin'),svg={stops:stops.map(st=>({pos:st.pos,color:hexOf(st.color),alpha:st.color.alpha})),angle:num(lin?.attrs.ang)/60000,radial:!lin};
+    if(!lin||stops.length<2)return{kind:'solid',color,svg,approx:stops.length>1};
+    const angle=num(lin.attrs.ang)/60000*Math.PI/180,cos=Math.cos(angle),sin=Math.sin(angle),span=(Math.abs(cos)+Math.abs(sin))/2||1;
+    const at=t=>{const i=stops.findIndex(st=>st.pos>=t);if(i<=0)return stops[i<0?stops.length-1:0].color;const a=stops[i-1],b=stops[i],f=(t-a.pos)/((b.pos-a.pos)||1);return{rgb:a.color.rgb.map((v,j)=>Math.round(v+(b.color.rgb[j]-v)*f)),alpha:a.color.alpha+(b.color.alpha-a.color.alpha)*f}};
+    const corner=(x,y)=>hexOf(at(clamp(((x-.5)*cos+(y-.5)*sin)/span/2+.5,0,1)));
+    return{kind:'solid',color,svg,gradient:{tl:corner(0,0),tr:corner(1,0),bl:corner(0,1),br:corner(1,1)},approx:stops.length>2&&Math.abs(Math.sin(2*angle))>.01};
   }
   function readLine(ln,ctx,ph,base){
     const out=base?{...base}:{width:0,color:null,dash:false,head:null,tail:null};
@@ -165,53 +179,78 @@
     for(const [tag,key] of [['a:headEnd','head'],['a:tailEnd','tail']]){const e=kid(ln,tag);if(e)out[key]=e.attrs.type&&e.attrs.type!=='none'?{type:e.attrs.type,w:e.attrs.w||'med',len:e.attrs.len||'med'}:null}
     return out;
   }
-  function readVisual(n,ctx){
-    const spPr=kid(n,'p:spPr'),style=kid(n,'p:style');
-    let fill=readFill(spPr,ctx),line={width:0,color:null,dash:false,head:null,tail:null},shadow=false;
+  function readVisual(n,ctx,inherited=[]){
+    const sps=[kid(n,'p:spPr'),...inherited.map(x=>kid(x,'p:spPr'))].filter(Boolean),style=kid(n,'p:style')||inherited.map(x=>kid(x,'p:style')).find(Boolean)||null;
+    let fill=null,line={width:0,color:null,dash:false,head:null,tail:null},shadow=false;
+    for(const sp of sps){fill=readFill(sp,ctx);if(fill)break}
     if(style){
       const fr=kid(style,'a:fillRef'),lr=kid(style,'a:lnRef'),er=kid(style,'a:effectRef');
-      if(!fill&&fr){const idx=num(fr.attrs.idx),ph=readColor(fr,ctx);if(idx){const list=dig(ctx.fmt,idx>1000?'a:bgFillStyleLst':'a:fillStyleLst'),item=list?.children[idx>1000?idx-1001:idx-1];fill=(item&&readFill({children:[item]},ctx,ph))||(ph?{kind:'solid',color:ph}:null)}else fill={kind:'none'}}
+      if(!fill&&fr){const idx=num(fr.attrs.idx),ph=readColor(fr,ctx);if(idx){const list=dig(ctx.fmt,idx>1000?'a:bgFillStyleLst':'a:fillStyleLst'),item=list?.children[idx>1000?idx-1001:idx-1];fill=(item&&readFill({children:[item]},ctx,ph))||(ph?{kind:'solid',color:ph}:null);if(fill?.kind==='image'&&ctx.themePath)fill.rels=ctx.pkg.rels(ctx.themePath)}else fill={kind:'none'}}
       if(lr&&num(lr.attrs.idx)){const ph=readColor(lr,ctx),item=dig(ctx.fmt,'a:lnStyleLst')?.children[num(lr.attrs.idx)-1];line=item?readLine(item,ctx,ph):{...line,color:ph,width:ph?1:0}}
       if(er&&num(er.attrs.idx)){const item=dig(ctx.fmt,'a:effectStyleLst')?.children[num(er.attrs.idx)-1];shadow=!!dig(item,'a:effectLst','a:outerShdw')}
     }
-    const ln=kid(spPr,'a:ln');if(ln)line=readLine(ln,ctx,null,line);
-    const effects=kid(spPr,'a:effectLst');if(effects)shadow=!!kid(effects,'a:outerShdw');
+    for(const sp of [...sps].reverse()){const ln=kid(sp,'a:ln');if(ln)line=readLine(ln,ctx,null,line)}
+    const effects=sps.map(sp=>kid(sp,'a:effectLst')).find(Boolean);if(effects)shadow=!!kid(effects,'a:outerShdw');
     return{fill:fill||{kind:'none'},line,shadow};
   }
   const CJK=/[\u3000-\u303f\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
-  const DEFAULT_SIZE={title:44,ctrTitle:44,subTitle:24,body:24,obj:24};
   function themeFont(face,ctx){
     if(!face||face[0]!=='+')return face||null;
     const [kind,script]=face.slice(1).split('-'),group=dig(ctx.fonts,kind==='mj'?'a:majorFont':'a:minorFont');
     return kid(group,script==='ea'?'a:ea':script==='cs'?'a:cs':'a:latin')?.attrs.typeface||null;
   }
-  function readText(body,ctx,shape,phType,inherited){
+  // Where a shape's text formatting comes from, most specific first: the shape and its layout/master placeholders, then
+  // the shape style's font reference, then the master's title/body/other text styles and the presentation default.
+  function textSources(ctx,inherited=[],phType=null){
+    const kind=phType==null?'other':['title','ctrTitle'].includes(phType)?'title':['dt','ftr','sldNum','hdr'].includes(phType)?'other':'body';
+    const master=dig(ctx.master,'p:txStyles',{title:'p:titleStyle',body:'p:bodyStyle',other:'p:otherStyle'}[kind]);
+    return{kind,local:inherited.map(n=>dig(n,'p:txBody','a:lstStyle')).filter(Boolean),global:[master,ctx.defaultText].filter(Boolean),bodyPrs:inherited.map(n=>dig(n,'p:txBody','a:bodyPr')).filter(Boolean)};
+  }
+  const first=(chain,read)=>{for(const node of chain){const value=read(node);if(value!=null)return value}return null};
+  function readText(body,ctx,shape,src=textSources(ctx)){
     if(!body)return null;
-    const base=kid(inherited,'p:txBody'),baseLevel=dig(base,'a:lstStyle','a:lvl1pPr'),bodyPr={attrs:{...(kid(base,'a:bodyPr')?.attrs||{}),...(kid(body,'a:bodyPr')?.attrs||{})}},style=kid(shape,'p:style'),paragraphs=kids(body,'a:p'),math=[];
-    let align=null,firstText=null,firstAny=null,plain='';
+    const local=[kid(body,'a:lstStyle'),...src.local].filter(Boolean),lists=[...local,...src.global],bodyPrs=[kid(body,'a:bodyPr'),...src.bodyPrs].filter(Boolean),style=kid(shape,'p:style'),paragraphs=kids(body,'a:p'),math=[];
+    const pChain=p=>{const pPr=kid(p,'a:pPr'),level=clamp(num(pPr?.attrs.lvl,0),0,8)+1;return[pPr,...lists.map(l=>kid(l,'a:lvl'+level+'pPr'))].filter(Boolean)};
+    let firstText=null,firstAny=null,plain='';
     const lines=paragraphs.map(p=>{
-      const pPr=kid(p,'a:pPr');let line='';
+      let line='';
       for(const c of expand(p.children)){
-        if(c.name==='a:r'||c.name==='a:fld'){const t=textOf(kid(c,'a:t')),rPr=kid(c,'a:rPr');line+=t;plain+=t;if(rPr&&!firstAny)firstAny=rPr;if(rPr&&t.trim()&&!firstText)firstText=rPr;if(t.trim()&&align==null)align=pPr?.attrs.algn||null}
+        if(c.name==='a:r'||c.name==='a:fld'){const raw=c.attrs.type==='slidenum'&&ctx.slideNumber?String(ctx.slideNumber):textOf(kid(c,'a:t')),caps=first([kid(c,'a:rPr'),...pChain(p).map(x=>kid(x,'a:defRPr'))].filter(Boolean),r=>r.attrs.cap??null),t=caps==='all'||caps==='small'?raw.toUpperCase():raw;line+=t;plain+=t;if(!firstAny)firstAny={run:c,p};if(t.trim()&&!firstText)firstText={run:c,p}}
         else if(c.name==='a:br')line+='\n';
-        else if(c.name==='a14:m'){math.push(c);line+=textOf(c);if(align==null)align=pPr?.attrs.algn||null}
+        else if(c.name==='a14:m'){math.push(c);line+=textOf(c);if(!firstText)firstText={run:null,p}}
       }
       return line;
     });
-    if(align==null)align=kid(paragraphs[0],'a:pPr')?.attrs.algn||baseLevel?.attrs.algn||'l';
-    const rPr=firstText||firstAny||paragraphs.map(p=>kid(p,'a:endParaRPr')).find(Boolean)||dig(kid(body,'a:lstStyle'),'a:lvl1pPr','a:defRPr')||null;
+    const pick=firstText||firstAny||{run:null,p:paragraphs[0]},pp=pChain(pick.p),own=kid(pick.run,'a:rPr')||(pick.run?null:kid(pick.p,'a:endParaRPr')),rChain=[own,...pp.map(x=>kid(x,'a:defRPr'))].filter(Boolean);
+    const level=clamp(num(kid(pick.p,'a:pPr')?.attrs.lvl,0),0,8)+1,localR=[own,kid(pick.p,'a:pPr'),...local.map(l=>kid(l,'a:lvl'+level+'pPr'))].filter(Boolean).map(x=>x===own?x:kid(x,'a:defRPr')).filter(Boolean),globalR=src.global.map(l=>kid(kid(l,'a:lvl'+level+'pPr'),'a:defRPr')).filter(Boolean);
     const text=lines.join('\n').replace(/\s+$/,m=>m.replace(/[^\n]/g,'')).replace(/\n+$/,'');
-    const fill=readFill(rPr,ctx),fontRef=kid(style,'a:fontRef');
-    const color=fill?.kind==='solid'?fill.color:(fontRef&&readColor(fontRef,ctx))||readColor({name:'a:schemeClr',attrs:{val:'tx1'},children:[]},ctx);
-    const latin=themeFont(kid(rPr,'a:latin')?.attrs.typeface,ctx),ea=themeFont(kid(rPr,'a:ea')?.attrs.typeface,ctx),minor=themeFont('+mn-lt',ctx),minorEa=themeFont('+mn-ea',ctx);
-    const font=CJK.test(text)?ea||latin||minorEa||minor:latin||ea||minor;
+    const fontRef=kid(style,'a:fontRef'),solid=chain=>{const f=first(chain,r=>readFill(r,ctx));return f?.kind==='solid'?f.color:null};
+    const color=solid(localR)||(fontRef&&readColor(fontRef,ctx))||solid(globalR)||readColor({name:'a:schemeClr',attrs:{val:'tx1'},children:[]},ctx);
+    const refFont=fontRef?.attrs.idx==='major'?'+mj':fontRef?.attrs.idx==='minor'?'+mn':null;
+    const face=tag=>themeFont(first(localR,r=>kid(r,tag)?.attrs.typeface||null)||(refFont&&refFont+(tag==='a:ea'?'-ea':'-lt'))||first(globalR,r=>kid(r,tag)?.attrs.typeface||null),ctx),major=src.kind==='title'?'+mj':'+mn';
+    const latin=face('a:latin'),ea=face('a:ea'),themeLatin=themeFont(major+'-lt',ctx),themeEa=themeFont(major+'-ea',ctx);
+    const font=CJK.test(text)?ea||latin||themeEa||themeLatin:latin||ea||themeLatin;
+    const autofit=first(bodyPrs,b=>b.children.find(c=>['a:normAutofit','a:noAutofit','a:spAutoFit'].includes(c.name))||null),scale=autofit?.name==='a:normAutofit'?pct(autofit.attrs.fontScale,100000)/100000:1;
+    const spacing=first(pp,x=>{const v=dig(x,'a:lnSpc','a:spcPct')?.attrs.val;return v==null?null:pct(v)/100000})||1;
+    const bodyAttr=name=>first(bodyPrs,b=>b.attrs[name]??null),algn=first(pp,x=>x.attrs.algn??null)||'l';
     return{
-      text,math,plain,hasRun:!!(firstText||firstAny),
-      fontSize:(num(rPr?.attrs.sz,0)/100||num(kid(baseLevel,'a:defRPr')?.attrs.sz,0)/100||DEFAULT_SIZE[phType]||18)*(ctx.pxPerPt||PX_PER_PT),bold:on(rPr?.attrs.b),italic:on(rPr?.attrs.i),color,fontFamily:font||null,
-      align:{l:'left',ctr:'center',r:'right',just:'left',dist:'center',thaiDist:'center',justLow:'left'}[align]||'left',
-      vAlign:{t:'top',ctr:'center',b:'bottom'}[bodyPr?.attrs.anchor||'t']||'top',
-      padding:num(bodyPr?.attrs.lIns,91440)/EMU
+      text,math,plain,hasRun:!!(firstText?.run||firstAny),
+      fontSize:(num(first(rChain,r=>r.attrs.sz??null),0)/100||18)*scale*(ctx.pxPerPt||PX_PER_PT),bold:on(first(rChain,r=>r.attrs.b??null)),italic:on(first(rChain,r=>r.attrs.i??null)),color,fontFamily:font||null,
+      align:{l:'left',ctr:'center',r:'right',just:'left',dist:'center',thaiDist:'center',justLow:'left'}[algn]||'left',
+      vAlign:{t:'top',ctr:'center',b:'bottom'}[bodyAttr('anchor')||'t']||'top',
+      padding:num(bodyAttr('lIns'),91440)/EMU,
+      // PowerPoint shrinks "shrink text on overflow" boxes while rendering; without a saved fontScale the size has to be estimated.
+      shrink:autofit?.name==='a:normAutofit'&&autofit.attrs.fontScale==null,spacing,
+      insets:{l:num(bodyAttr('lIns'),91440)/EMU,r:num(bodyAttr('rIns'),91440)/EMU,t:num(bodyAttr('tIns'),45720)/EMU,b:num(bodyAttr('bIns'),45720)/EMU}
     };
+  }
+  const charEm=ch=>CJK.test(ch)?1:/[A-Z]/.test(ch)?.62:/[a-z0-9]/.test(ch)?.5:ch===' '?.27:.4;
+  // Rough line-wrapping estimate (CJK glyphs are 1 em wide, Latin about half) used to emulate PowerPoint's autofit shrink.
+  function fitScale(t,w,h){
+    const width=Math.max(1,w-t.insets.l-t.insets.r),height=Math.max(1,h-t.insets.t-t.insets.b);
+    const lines=size=>t.text.split('\n').reduce((count,para)=>{let x=0,n=1;for(const token of para.match(/[\u3000-\u9fff\uff00-\uffef]|[^\s\u3000-\u9fff\uff00-\uffef]+\s*|\s+/g)||[]){const tw=Array.from(token).reduce((sum,ch)=>sum+charEm(ch),0)*size;if(x>0&&x+tw>width){n++;x=tw}else x+=tw}return count+n},0);
+    for(let scale=1;scale>.25;scale-=.05){const size=t.fontSize*scale;if(lines(size)*size*1.2*t.spacing<=height)return scale}
+    return .25;
   }
 
   // ---- OMML -> LaTeX ----
@@ -381,7 +420,8 @@
   function element(id,type,f){return{id,type,x:f.x,y:f.y,w:f.w,h:f.h,rotation:f.rot||0,opacity:1,visible:true,locked:false,text:'',fontSize:18,fontWeight:400,fontFamily:'HarmonyOS Sans SC',italic:false,textColor:'#172554',fill:'transparent',stroke:'transparent',strokeWidth:0,radius:0,align:'center',vAlign:'center',textOffsetX:0,textOffsetY:0,padding:8,dash:false,shadow:false,colorMode:'solid',groupId:null}}
   function applyText(e,t,k){
     if(!t)return;
-    Object.assign(e,{text:t.text,fontSize:Math.max(1,t.fontSize*k),fontWeight:t.bold?700:400,italic:t.italic,textColor:css(t.color)||'#172554',align:t.align,vAlign:t.vAlign,padding:Math.max(0,t.padding*k)});
+    const scale=t.shrink&&t.text.trim()?fitScale(t,e.w/k,e.h/k):1;
+    Object.assign(e,{text:t.text,fontSize:Math.max(1,t.fontSize*k*scale),fontWeight:t.bold?700:400,italic:t.italic,textColor:css(t.color)||'#172554',align:t.align,vAlign:t.vAlign,padding:Math.max(0,t.padding*k)});
     if(t.fontFamily)e.fontFamily=t.fontFamily;
   }
   function applyPaint(e,v,k){
@@ -389,6 +429,7 @@
     // A shared translucency is how FlowSketch exports element opacity, so it maps back to opacity.
     const opacity=alphas.length&&alphas.every(a=>Math.abs(a-alphas[0])<.01)&&alphas[0]<1?alphas[0]:1;
     Object.assign(e,{opacity,fill:fill?css(fill,opacity):'transparent',stroke:line?css(line.color,opacity):'transparent',strokeWidth:line?line.width*k:0,dash:!!(line&&line.dash),shadow:!!v.shadow});
+    if(v.fill.gradient){e.colorMode='gradient';e.gradientColors={...v.fill.gradient}}
   }
   function blipImage(ctx,blip){
     const target=ctx.rels.get(blip?.attrs['r:embed'])?.target,bytes=target&&ctx.pkg.read(target),ext=String(target||'').split('.').pop().toLowerCase();
@@ -397,13 +438,14 @@
   }
   function cropOf(blipFill){
     const r=kid(blipFill,'a:srcRect');if(!r)return null;
-    const l=clamp(num(r.attrs.l)/1e5,0,1),t=clamp(num(r.attrs.t)/1e5,0,1),w=clamp(1-l-Math.max(0,num(r.attrs.r)/1e5),0,1-l),h=clamp(1-t-Math.max(0,num(r.attrs.b)/1e5),0,1-t);
+    const l=clamp(pct(r.attrs.l)/1e5,0,1),t=clamp(pct(r.attrs.t)/1e5,0,1),w=clamp(1-l-Math.max(0,pct(r.attrs.r)/1e5),0,1-l),h=clamp(1-t-Math.max(0,pct(r.attrs.b)/1e5),0,1-t);
     return l||t||w<1||h<1?(w>0&&h>0?{x:l,y:t,w,h}:null):null;
   }
   function imageElement(id,f,ctx,blipFill,report){
     const image=blipImage(ctx,kid(blipFill,'a:blip'));
     if(image.error){report.approximated++;return{...element(id,'basicShape',f),shapeKind:'rect',fill:'#f3f4f6',stroke:'#9ca3af',strokeWidth:1,dash:true,text:'图片（'+image.error+'）无法在浏览器中显示',fontSize:14,textColor:'#4b5563'}}
-    return{...element(id,'image',f),src:image.src,fit:'cover',crop:cropOf(blipFill),flipX:!!f.flipH,flipY:!!f.flipV,transparentColor:null,colorTolerance:24,text:''};
+    const alpha=kid(kid(blipFill,'a:blip'),'a:alphaModFix');
+    return{...element(id,'image',f),opacity:alpha?clamp(pct(alpha.attrs.amt,100000)/100000,0,1):1,src:image.src,fit:'cover',crop:cropOf(blipFill),flipX:!!f.flipH,flipY:!!f.flipV,transparentColor:null,colorTolerance:24,text:''};
   }
   function nearestSide(target,p){
     const d={left:Math.abs(p.x-target.x),right:Math.abs(p.x-target.x-target.w),top:Math.abs(p.y-target.y),bottom:Math.abs(p.y-target.y-target.h)};
@@ -425,14 +467,49 @@
     for(const c of path.children){if(c.name==='a:close')closed=true;else{if(c.name==='a:cubicBezTo'||c.name==='a:quadBezTo'||c.name==='a:arcTo')curve=true;for(const pt of kids(c,'a:pt'))pts.push({x:num(pt.attrs.x),y:num(pt.attrs.y)})}}
     return{pts,curve,closed,w:num(path.attrs.w),h:num(path.attrs.h)};
   }
-  function placeholderShape(ctx,ph){
+  // Freeform (custom geometry) shapes have no FlowSketch counterpart, so they become crisp SVG pictures.
+  const fx=x=>+x.toFixed(2);
+  function customSvg(spPr,frame,v,k){
+    const paths=kids(dig(spPr,'a:custGeom','a:pathLst'),'a:path');if(!paths.length||!frame)return null;
+    const w=Math.max(1,frame.w/EMU*k),h=Math.max(1,frame.h/EMU*k),line=v.line.color&&v.line.width>0?v.line:null,sw=line?line.width*k:0,pad=Math.ceil(sw/2)+1;
+    const fill=v.fill.kind==='solid'?v.fill:null;let paint='none',defs='';
+    if(fill?.svg&&fill.svg.stops.length>1){
+      const a=fill.svg.angle*Math.PI/180,cos=Math.cos(a),sin=Math.sin(a),span=(Math.abs(cos)+Math.abs(sin))/2,stops=fill.svg.stops.map(st=>`<stop offset="${fx(st.pos)}" stop-color="${st.color}" stop-opacity="${fx(st.alpha)}"/>`).join('');
+      defs=fill.svg.radial?`<radialGradient id="g" cx=".5" cy=".5" r=".71">${stops}</radialGradient>`:`<linearGradient id="g" x1="${fx(.5-cos*span)}" y1="${fx(.5-sin*span)}" x2="${fx(.5+cos*span)}" y2="${fx(.5+sin*span)}">${stops}</linearGradient>`;paint='url(#g)';
+    }else if(fill)paint=hexOf(fill.color)+'" fill-opacity="'+fx(fill.color.alpha);
+    const strokeAttrs=line?` stroke="${hexOf(line.color)}" stroke-opacity="${fx(line.color.alpha)}" stroke-width="${fx(sw)}" stroke-linejoin="round"${line.dash?` stroke-dasharray="${fx(sw*4)} ${fx(sw*3)}"`:''}`:' stroke="none"';
+    const body=paths.map(p=>{
+      const sx=w/(num(p.attrs.w)||frame.w),sy=h/(num(p.attrs.h)||frame.h),P=pt=>({x:num(pt?.attrs.x)*sx,y:num(pt?.attrs.y)*sy});let d='',cur={x:0,y:0},start=cur;
+      for(const c of p.children){
+        const pts=kids(c,'a:pt').map(P);
+        if(c.name==='a:moveTo'){cur=start=pts[0];d+=`M${fx(cur.x)} ${fx(cur.y)}`}
+        else if(c.name==='a:lnTo'){cur=pts[0];d+=`L${fx(cur.x)} ${fx(cur.y)}`}
+        else if(c.name==='a:cubicBezTo'&&pts.length===3){cur=pts[2];d+='C'+pts.map(q=>fx(q.x)+' '+fx(q.y)).join(' ')}
+        else if(c.name==='a:quadBezTo'&&pts.length===2){cur=pts[1];d+='Q'+pts.map(q=>fx(q.x)+' '+fx(q.y)).join(' ')}
+        else if(c.name==='a:arcTo'){
+          const rx=num(c.attrs.wR)*sx,ry=num(c.attrs.hR)*sy,st=num(c.attrs.stAng)/60000*Math.PI/180,swing=num(c.attrs.swAng)/60000,cx=cur.x-rx*Math.cos(st),cy=cur.y-ry*Math.sin(st);
+          for(const part of Math.abs(swing)>=360?[swing/2,swing/2]:[swing]){const from=Math.atan2((cur.y-cy)/(ry||1),(cur.x-cx)/(rx||1)),to=from+part*Math.PI/180;cur={x:cx+rx*Math.cos(to),y:cy+ry*Math.sin(to)};d+=`A${fx(rx)} ${fx(ry)} 0 ${Math.abs(part)>180?1:0} ${part>0?1:0} ${fx(cur.x)} ${fx(cur.y)}`}
+        }
+        else if(c.name==='a:close'){d+='Z';cur=start}
+      }
+      return d?`<path d="${d}" fill-rule="evenodd" fill="${p.attrs.fill==='none'?'none':paint}"${['0','false'].includes(p.attrs.stroke)?' stroke="none"':strokeAttrs}/>`:'';
+    }).join('');
+    if(!body)return null;
+    const flip=frame.flipH||frame.flipV?` transform="translate(${frame.flipH?w:0} ${frame.flipV?h:0}) scale(${frame.flipH?-1:1} ${frame.flipV?-1:1})"`:'';
+    const svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${fx(w+2*pad)}" height="${fx(h+2*pad)}" viewBox="${-pad} ${-pad} ${fx(w+2*pad)} ${fx(h+2*pad)}">${defs?'<defs>'+defs+'</defs>':''}<g${flip}>${body}</g></svg>`;
+    return{src:'data:image/svg+xml;base64,'+base64(new TextEncoder().encode(svg)),frame:{x:frame.x/EMU*k-pad,y:frame.y/EMU*k-pad,w:w+2*pad,h:h+2*pad,rot:frame.rot}};
+  }
+  function placeholderChain(ctx,ph){
+    const layout=placeholderIn(ctx.layout,ph,true)||placeholderIn(ctx.layout,ph,false),layoutPh=layout&&dig(nvOf(layout),'p:nvPr','p:ph');
+    const master=placeholderIn(ctx.master,layoutPh||ph,false);
+    return[layout,master].filter(Boolean);
+  }
+  function placeholderIn(part,ph,strict){
     const type=ph.attrs.type||'obj',idx=ph.attrs.idx,body=t=>t==='obj'||t==='body',match=(n,strict)=>{
       const p=dig(nvOf(n),'p:nvPr','p:ph');if(!p)return false;const t=p.attrs.type||'obj';
       return strict?(idx!=null&&p.attrs.idx===idx)||(idx==null&&t===type):t===type||(body(t)&&body(type))||(t==='title'&&type==='ctrTitle');
     };
-    for(const [part,strict] of [[ctx.layout,true],[ctx.layout,false],[ctx.master,false]]){
-      for(const n of expand(dig(part,'p:cSld','p:spTree')?.children||[]))if(n.name==='p:sp'&&match(n,strict))return n;
-    }
+    for(const n of expand(dig(part,'p:cSld','p:spTree')?.children||[]))if(n.name==='p:sp'&&match(n,strict))return n;
     return null;
   }
   function readTags(ctx,list){
@@ -445,18 +522,19 @@
   }
 
   // ---- Slide context ----
-  function slideContext(pkg,path){
+  function slideContext(pkg,path,pres){
     const slide=pkg.xml(path),layoutPath=pkg.relOfType(path,'/slideLayout'),layout=layoutPath&&pkg.xml(layoutPath),masterPath=layoutPath&&pkg.relOfType(layoutPath,'/slideMaster'),master=masterPath&&pkg.xml(masterPath),themePath=masterPath&&pkg.relOfType(masterPath,'/theme'),theme=themePath&&pkg.xml(themePath);
     const scheme={};for(const c of dig(theme,'a:themeElements','a:clrScheme')?.children||[])scheme[c.name.replace(/^a:/,'')]=c;
     let map={bg1:'lt1',tx1:'dk1',bg2:'lt2',tx2:'dk2',...(kid(master,'p:clrMap')?.attrs||{})};
     for(const part of [layout,slide]){const o=dig(part,'p:clrMapOvr','a:overrideClrMapping');if(o)map={...map,...o.attrs}}
-    return{pxPerPt:PX_PER_PT,pkg,path,slide,layout,master,scheme,map,fonts:dig(theme,'a:themeElements','a:fontScheme'),fmt:dig(theme,'a:themeElements','a:fmtScheme'),rels:pkg.rels(path)};
+    return{pxPerPt:PX_PER_PT,pkg,path,slide,layout,layoutPath,master,masterPath,themePath,scheme,map,defaultText:dig(pres,'p:defaultTextStyle'),fonts:dig(theme,'a:themeElements','a:fontScheme'),fmt:dig(theme,'a:themeElements','a:fmtScheme'),rels:pkg.rels(path)};
   }
-  function background(ctx){
-    for(const part of [ctx.slide,ctx.layout,ctx.master]){
+  // Picture fills resolve against the part that declares them: the slide, layout or master for bgPr, the theme for bgRef.
+  function background(ctx,parts=[[ctx.slide,ctx.path],[ctx.layout,ctx.layoutPath],[ctx.master,ctx.masterPath]]){
+    for(const [part,path] of parts){
       const bg=dig(part,'p:cSld','p:bg');if(!bg)continue;
-      const pr=kid(bg,'p:bgPr');if(pr){const f=readFill(pr,ctx);if(f)return f;continue}
-      const ref=kid(bg,'p:bgRef');if(ref){const ph=readColor(ref,ctx),idx=num(ref.attrs.idx),item=idx>1000?dig(ctx.fmt,'a:bgFillStyleLst')?.children[idx-1001]:null,f=item&&readFill({children:[item]},ctx,ph);return f||(ph?{kind:'solid',color:ph}:null)}
+      const pr=kid(bg,'p:bgPr');if(pr){const f=readFill(pr,ctx);if(f)return{...f,rels:ctx.pkg.rels(path)};continue}
+      const ref=kid(bg,'p:bgRef');if(ref){const ph=readColor(ref,ctx),idx=num(ref.attrs.idx),item=idx>1000?dig(ctx.fmt,'a:bgFillStyleLst')?.children[idx-1001]:dig(ctx.fmt,'a:fillStyleLst')?.children[idx-1],f=item&&readFill({children:[item]},ctx,ph);return f?{...f,rels:ctx.themePath?ctx.pkg.rels(ctx.themePath):ctx.rels}:ph?{kind:'solid',color:ph}:null}
     }
     return null;
   }
@@ -474,26 +552,39 @@
   }
 
   // ---- Generic conversion (shapes authored in PowerPoint or older FlowSketch exports) ----
-  function convertGeneric(entry,ctx,k,report,fresh,links){
-    const n=entry.node,nv=nvOf(n),ph=dig(nv,'p:nvPr','p:ph'),frameEmu=entry.frameEmu;
+  // Graphics drawn from the master and layout behind a slide (placeholders there are only templates), following showMasterSp.
+  function templateEntries(ctx){
+    if(ctx.slide?.attrs.showMasterSp==='0')return[];
+    const parts=[];if(ctx.master&&ctx.layout?.attrs.showMasterSp!=='0')parts.push([ctx.master,ctx.masterPath]);if(ctx.layout)parts.push([ctx.layout,ctx.layoutPath]);
+    return parts.flatMap(([part,path])=>{const partCtx={...ctx,rels:ctx.pkg.rels(path)};return collect(dig(part,'p:cSld','p:spTree'),{skipped:0}).filter(entry=>!dig(nvOf(entry.node),'p:nvPr','p:ph')).map(entry=>({...entry,ctx:partCtx,template:true}))});
+  }
+  const OFFICE_ACCENTS=new Set(['156082,E97132,196B24,0F9ED5,A02B93,4EA72E','4472C4,ED7D31,A5A5A5,FFC000,5B9BD5,70AD47','4F81BD,C0504D,9BBB59,8064A2,4BACC6,F79646']);
+  // Whether a slide relies on template content that FlowSketch flattens: master/layout graphics, a non-white template background or a custom theme.
+  function templateInfo(ctx){
+    const bg=background(ctx,[[ctx.layout,ctx.layoutPath],[ctx.master,ctx.masterPath]]),accents=[1,2,3,4,5,6].map(i=>{const c=readColor(ctx.scheme['accent'+i],ctx);return c?hexOf(c).slice(1).toUpperCase():''}).join(',');
+    return{graphics:templateEntries(ctx).length,background:!!bg&&!(bg.kind==='solid'&&!bg.gradient&&bg.color.rgb.every(v=>v>=250)),theme:!!ctx.scheme.accent1&&!OFFICE_ACCENTS.has(accents)};
+  }
+  function convertGeneric(entry,slideCtx,k,report,fresh,links){
+    const ctx=entry.ctx||slideCtx,n=entry.node,nv=nvOf(n),ph=dig(nv,'p:nvPr','p:ph'),frameEmu=entry.frameEmu,inherited=entry.inherited||[];
     if(n.name==='p:graphicFrame')return convertFrame(entry,ctx,k,report,fresh);
     if(!frameEmu){report.skipped++;return[]}
     const f=pxFrame(frameEmu,k),spPr=kid(n,'p:spPr');
-    if(n.name==='p:pic')return[imageElement(fresh(),f,ctx,kid(n,'p:blipFill'),report)];
-    const v=readVisual(n,ctx),geom=kid(spPr,'a:prstGeom'),prst=geom?.attrs.prst||null;
+    if(n.name==='p:pic')return kid(kid(n,'p:blipFill'),'a:blip')?.attrs['r:embed']?[imageElement(fresh(),f,ctx,kid(n,'p:blipFill'),report)]:[];
+    const v=readVisual(n,ctx,inherited),geom=kid(spPr,'a:prstGeom')||first(inherited,i=>dig(i,'p:spPr','a:prstGeom')),prst=geom?.attrs.prst||null;
     if(n.name==='p:cxnSp'||prst==='line'||prst==='straightConnector1'||/^(bent|curved)Connector/.test(prst||'')){
       const x=readXfrm(dig(spPr,'a:xfrm'));const [a,b]=lineEnds(x,entry.chain,k),c=connectorElement(fresh(),a,b,/^bent/.test(prst||'')?'orthogonal':/^curved/.test(prst||'')?'curve':'straight',v,k);
       const cn=kid(nv,'p:cNvCxnSpPr');links.push({element:c,from:kid(cn,'a:stCxn')?.attrs.id,to:kid(cn,'a:endCxn')?.attrs.id});
       return[c];
     }
     const path=!geom&&customPath(spPr);
-    if(path&&!path.closed&&v.fill.kind==='none'&&v.line.color&&path.pts.length>=2){
+    if(path&&!path.closed&&!path.curve&&v.fill.kind==='none'&&v.line.color&&path.pts.length>=2){
       const sx=path.w?frameEmu.w/path.w:1,sy=path.h?frameEmu.h/path.h:1,pts=path.pts.map(p=>{const q=mapPoint(entry.chain,{x:frameEmu.x+p.x*sx,y:frameEmu.y+p.y*sy});return{x:q.x/EMU*k,y:q.y/EMU*k}});
-      const axis=pts.every((p,i)=>!i||Math.abs(p.x-pts[i-1].x)<.5||Math.abs(p.y-pts[i-1].y)<.5),route=path.curve?'curve':pts.length===2?'straight':axis?'orthogonal':'straight';
-      if(pts.length>2&&!axis&&!path.curve||path.curve)report.approximated++;
-      return[connectorElement(fresh(),pts[0],pts[pts.length-1],route,v,k)];
+      const axis=pts.every((p,i)=>!i||Math.abs(p.x-pts[i-1].x)<.5||Math.abs(p.y-pts[i-1].y)<.5);
+      if(pts.length===2||axis)return[connectorElement(fresh(),pts[0],pts[pts.length-1],pts.length===2?'straight':'orthogonal',v,k)];
     }
-    const t=readText(kid(n,'p:txBody'),ctx,n,ph?.attrs.type||(ph?'obj':null),entry.inherited);
+    const t=readText(kid(n,'p:txBody'),ctx,n,textSources(ctx,inherited,ph?(ph.attrs.type||'obj'):null));
+    // An unfilled placeholder only shows prompt text while editing, so it has nothing to import.
+    if(ph&&!(t&&t.text.trim())&&v.fill.kind==='none'&&!(v.line.color&&v.line.width>0))return[];
     if(t&&t.math.length===1&&!t.plain.trim()){
       const m=ommlToLatex(t.math[0]);
       if(m)return[{...element(fresh(),'formula',f),latex:m.latex,displayMode:m.displayMode,fontSize:Math.max(1,(m.fontSize||32)*k),textColor:m.color||css(t.color)||'#172554',formulaTemplateId:null,formulaValues:null}];
@@ -502,10 +593,12 @@
     }
     if(t&&t.math.length)report.approximated++;
     const out=[];
-    if(v.fill.kind==='image'){out.push(imageElement(fresh(),f,ctx,v.fill.node,report));if(!t||!t.text.trim())return out}
-    if(path||(prst&&!PRESET_KIND[prst]&&!EXACT_APPROX.has(prst))||v.fill.approx)report.approximated++;
     const hasText=!!(t&&t.text.trim()),plainBox=v.fill.kind!=='solid'&&!(v.line.color&&v.line.width>0);
-    const e=element(fresh(),hasText&&plainBox&&(on(kid(nv,'p:cNvSpPr')?.attrs.txBox)||!prst||prst==='rect'||out.length)?'text':'basicShape',f);
+    if(v.fill.kind==='image')out.push(imageElement(fresh(),f,v.fill.rels?{...ctx,rels:v.fill.rels}:ctx,v.fill.node,report));
+    else if(path){const svg=customSvg(spPr,mapFrame(entry.chain,readXfrm(dig(spPr,'a:xfrm'))||frameEmu),v,k);if(svg)out.push({...element(fresh(),'image',svg.frame),src:svg.src,fit:'contain',crop:null,flipX:false,flipY:false,transparentColor:null,colorTolerance:24,text:''});else report.approximated++}
+    if(out.length&&!hasText)return out;
+    if(!path&&prst&&!PRESET_KIND[prst]&&!EXACT_APPROX.has(prst)||v.fill.approx)report.approximated++;
+    const e=element(fresh(),hasText&&(out.length||plainBox&&(on(kid(nv,'p:cNvSpPr')?.attrs.txBox)||!prst||prst==='rect'))?'text':'basicShape',f);
     applyText(e,t,k);if(!out.length)applyPaint(e,v,k);
     if(e.type==='basicShape'){
       let kind=PRESET_KIND[prst]||APPROX_KIND[prst]||'rect';
@@ -532,7 +625,7 @@
           const f=pxFrame(mapFrame(entry.chain,{x:cx,y:cy,w,h,rot:0,flipH:false,flipV:false}),k),pr=kid(tc,'a:tcPr'),fill=readFill(pr,ctx),line=['a:lnT','a:lnL','a:lnB','a:lnR'].map(t=>kid(pr,t)).find(Boolean),lv=readLine(line,ctx);
           if(!fill)styled=true;
           const e={...element(fresh(),'basicShape',f),shapeKind:'rect'};
-          applyText(e,readText(kid(tc,'a:txBody'),ctx,null,null),k);
+          applyText(e,readText(kid(tc,'a:txBody'),ctx,null),k);
           applyPaint(e,{fill:fill||{kind:'solid',color:{rgb:[255,255,255],alpha:1}},line:lv.color?lv:{width:1,color:{rgb:[191,197,210],alpha:1},dash:false},shadow:false},k);
           e.padding=num(pr?.attrs.marL,91440)/EMU*k;e.vAlign={t:'top',ctr:'center',b:'bottom'}[pr?.attrs.anchor||'t']||'top';
           out.push(e);
@@ -565,7 +658,7 @@
     }else{
       if(moved){const f=pxFrame(now,k);Object.assign(e,{x:f.x,y:f.y,w:f.w,h:f.h});if(Math.abs(normAngle(now.rot-(Number(e.rotation)||0)))>.05)e.rotation=now.rot}
       if(e.type==='formula'){
-        const math=n.name==='p:sp'?readText(kid(n,'p:txBody'),ctx,n,null)?.math[0]:null,m=math&&ommlToLatex(math);
+        const math=n.name==='p:sp'?readText(kid(n,'p:txBody'),ctx,n)?.math[0]:null,m=math&&ommlToLatex(math);
         if(m&&m.latex!==meta.omml){e.latex=m.latex;if(m.fontSize)e.fontSize=m.fontSize*k;if(m.color)e.textColor=m.color}
       }else if(e.type==='image'){
         const fill=kid(n,'p:blipFill'),image=fill&&blipImage(ctx,kid(fill,'a:blip'));
@@ -577,7 +670,7 @@
     return e;
   }
   function reconcileShape(e,n,ctx,k){
-    const v=readVisual(n,ctx),t=readText(kid(n,'p:txBody'),ctx,n,null),prst=dig(n,'p:spPr','a:prstGeom')?.attrs.prst,opacity=e.opacity??1;
+    const v=readVisual(n,ctx),t=readText(kid(n,'p:txBody'),ctx,n),prst=dig(n,'p:spPr','a:prstGeom')?.attrs.prst,opacity=e.opacity??1;
     const text=t?t.text:'';if(text!==String(e.text??'').replace(/\n+$/,''))e.text=text;
     if(t&&t.hasRun&&text){
       if(Math.abs(t.fontSize/ctx.pxPerPt*100-Math.round((Number(e.fontSize)||18)*75))>.5)e.fontSize=t.fontSize*k;
@@ -591,7 +684,8 @@
       const kind=PRESET_KIND[prst]||APPROX_KIND[prst];if(kind){e.shapeKind=kind;if(prst==='roundRect'&&!(Number(e.radius)>0))e.radius=.16667*Math.min(e.w,e.h)}
     }
     if(e.type!=='text'){
-      if(v.fill.kind==='solid'){if(e.colorMode==='gradient'||!sameColor(v.fill.color,e.fill,opacity)){e.colorMode='solid';e.fill=css(v.fill.color,opacity)}}
+      if(v.fill.gradient){e.colorMode='gradient';e.gradientColors={...v.fill.gradient};e.fill=css(v.fill.color,opacity)}
+      else if(v.fill.kind==='solid'){if(e.colorMode==='gradient'||!sameColor(v.fill.color,e.fill,opacity)){e.colorMode='solid';e.fill=css(v.fill.color,opacity)}}
       else if(v.fill.kind==='none'&&(e.colorMode==='gradient'||parseCss(e.fill)?.alpha>0)){e.colorMode='solid';e.fill='transparent'}
     }
     const line=v.line.color&&v.line.width>0?v.line:null,had=(Number(e.strokeWidth)||0)>0&&parseCss(e.stroke)?.alpha>0;
@@ -607,28 +701,35 @@
   // ---- Public API ----
   function entryFrame(entry,ctx){
     const n=entry.node,x=n.name==='p:graphicFrame'?readXfrm(kid(n,'p:xfrm')):readXfrm(dig(n,'p:spPr','a:xfrm'));
-    const ph=dig(nvOf(n),'p:nvPr','p:ph');entry.inherited=ph?placeholderShape(ctx,ph):null;const base=x||readXfrm(dig(entry.inherited,'p:spPr','a:xfrm'));
+    const ph=dig(nvOf(n),'p:nvPr','p:ph');entry.ph=ph;entry.inherited=ph?placeholderChain(ctx,ph):[];const base=x||first(entry.inherited,i=>readXfrm(dig(i,'p:spPr','a:xfrm')));
     return base?mapFrame(entry.chain,base):null;
   }
   function inspect(bytes){
     const pkg=openPackage(bytes),presPath=pkg.relOfType('','/officeDocument')||'ppt/presentation.xml',pres=pkg.xml(presPath);
     if(!pres||pres.name!=='p:presentation')throw Error('不是有效的 PPTX 文件');
     const size=kid(pres,'p:sldSz'),rels=pkg.rels(presPath),slides=kids(kid(pres,'p:sldIdLst'),'p:sldId').map(s=>rels.get(s.attrs['r:id'])?.target).filter(path=>path&&pkg.xml(path));
-    const app=pkg.xml(pkg.relOfType('','/extended-properties')||'docProps/app.xml'),deck={pkg,cx:num(size?.attrs.cx,12192000),cy:num(size?.attrs.cy,6858000),slides,legacyFlowSketch:textOf(kid(app,'Application')).trim()==='FlowSketch'};
+    const app=pkg.xml(pkg.relOfType('','/extended-properties')||'docProps/app.xml'),deck={pkg,pres,cx:num(size?.attrs.cx,12192000),cy:num(size?.attrs.cy,6858000),slides,legacyFlowSketch:textOf(kid(app,'Application')).trim()==='FlowSketch'};
     deck.info=slides.map((path,index)=>{
-      const ctx=slideContext(pkg,path),meta=readTags(ctx,dig(ctx.slide,'p:cSld','p:custDataLst')).find(m=>m.role==='slide'),entries=collect(dig(ctx.slide,'p:cSld','p:spTree'),{skipped:0});
+      const ctx=slideContext(pkg,path,pres),meta=readTags(ctx,dig(ctx.slide,'p:cSld','p:custDataLst')).find(m=>m.role==='slide'),entries=collect(dig(ctx.slide,'p:cSld','p:spTree'),{skipped:0});
       let title='',heading='',count=0;
       for(const entry of entries){
         const nv=nvOf(entry.node),tag=readTags(ctx,dig(nv,'p:nvPr','p:custDataLst'))[0];if(!tag||tag.role==='element')count++;
-        const type=dig(nv,'p:nvPr','p:ph')?.attrs.type,body=readText(kid(entry.node,'p:txBody'),ctx,entry.node,null),text=body&&!body.math.length?body.text.trim().split('\n')[0].slice(0,80):'';
+        const type=dig(nv,'p:nvPr','p:ph')?.attrs.type,body=readText(kid(entry.node,'p:txBody'),ctx,entry.node),text=body&&!body.math.length?body.text.trim().split('\n')[0].slice(0,80):'';
         if(!text)continue;if(!title)title=text;if(!heading&&(type==='title'||type==='ctrTitle'))heading=text;
       }
-      return{index,hidden:ctx.slide.attrs.show==='0',title:heading||title,count,flowsketch:!!meta,name:meta?.project?.name||null};
+      const template=meta||deck.legacyFlowSketch?{graphics:0,background:false,theme:false}:templateInfo(ctx);
+      return{index,hidden:ctx.slide.attrs.show==='0',title:heading||title,count,flowsketch:!!meta,name:meta?.project?.name||null,template:{...template,used:template.graphics>0||template.background||template.theme}};
     });
     return deck;
   }
+  function bindLinks(links,byShape){
+    for(const link of links)for(const [key,side] of [['from','fromSide'],['to','toSide']]){
+      const target=link[key]!=null?byShape.get(link[key]):null;if(!target||target.type==='connector')continue;
+      const p={x:link.element[key+'X'],y:link.element[key+'Y']};link.element[key+'Id']=target.id;link.element[side]=nearestSide(target,p);
+    }
+  }
   function importSlide(deck,index,options={}){
-    const pkg=deck.pkg,ctx=slideContext(pkg,deck.slides[index]),report={approximated:0,skipped:0};
+    const pkg=deck.pkg,ctx=slideContext(pkg,deck.slides[index],deck.pres),report={approximated:0,skipped:0};ctx.slideNumber=index+1;
     const slideMeta=readTags(ctx,dig(ctx.slide,'p:cSld','p:custDataLst')).find(m=>m.role==='slide')||null,canvasMeta=slideMeta?.project?.canvas||null;
     // FlowSketch exports made before element tags existed wrote one point per canvas pixel.
     if(!slideMeta&&deck.legacyFlowSketch)ctx.pxPerPt=1;
@@ -650,18 +751,27 @@
       const hidden=on(dig(nvOf(entry.node),'p:cNvPr')?.attrs.hidden);
       for(const e of made){if(hidden)e.visible=false;elements.push(e);if(entry.groupKey&&e.type!=='connector')groupKeys.set(e,entry.groupKey)}
     }
-    for(const link of links)for(const [key,side] of [['from','fromSide'],['to','toSide']]){
-      const target=link[key]!=null?byShape.get(link[key]):null;if(!target||target.type==='connector')continue;
-      const p={x:link.element[key+'X'],y:link.element[key+'Y']};link.element[key+'Id']=target.id;link.element[side]=nearestSide(target,p);
-    }
+    bindLinks(links,byShape);
     for(const h of slideMeta?.hidden||[]){
       if(!h?.element||typeof h.element!=='object'||elements.some(e=>e.id===h.element.id))continue;
       const at=h.after?elements.findIndex(e=>e.id===h.after)+1:0;elements.splice(Math.max(0,at),0,JSON.parse(JSON.stringify(h.element)));
     }
-    const bg=background(ctx);
-    if(bg?.kind==='image'){const f={x:0,y:0,w:width,h:height,rot:0};elements.unshift({...imageElement(fresh(),f,ctx,bg.node,report),locked:true})}
+    const bg=background(ctx),full={x:0,y:0,w:width,h:height,rot:0},base=[],templateIds=[];
+    if(bg?.kind==='image'){if(kid(bg.node,'a:tile')||dig(bg.node,'a:blip','a:duotone'))report.approximated++;base.push({...imageElement(fresh(),full,{...ctx,rels:bg.rels},bg.node,report),fit:'cover',locked:true})}
+    if(bg?.gradient)base.push({...element(fresh(),'basicShape',full),shapeKind:'rect',fill:css(bg.color),colorMode:'gradient',gradientColors:{...bg.gradient},locked:true});
+    if(!slideMeta&&options.masterGraphics!==false){
+      const templateLinks=[],templateShapes=new Map();
+      for(const entry of templateEntries(ctx)){
+        entry.frameEmu=entryFrame(entry,entry.ctx);
+        const made=convertGeneric(entry,ctx,k,report,fresh,templateLinks),shapeId=dig(nvOf(entry.node),'p:cNvPr')?.attrs.id;if(shapeId!=null&&made[0])templateShapes.set(shapeId,made[0]);
+        for(const e of made){e.locked=true;base.push(e);if(e.type!=='connector')templateIds.push(e.id)}
+      }
+      bindLinks(templateLinks,templateShapes);
+    }
+    elements.unshift(...base);
     const ids=new Set(elements.map(e=>e.id)),groups=[],grouped=new Set();
     elements.forEach(e=>{e.groupId=null});
+    if(templateIds.length){const id=fresh();groups.push({id,name:'母版',memberIds:templateIds,autoStack:false,stackX:12,stackY:12});templateIds.forEach(m=>{grouped.add(m);elements.find(e=>e.id===m).groupId=id})}
     for(const g of Array.isArray(slideMeta?.project?.groups)?slideMeta.project.groups:[]){
       const members=(Array.isArray(g?.memberIds)?g.memberIds:[]).filter(id=>ids.has(id)&&!grouped.has(id)&&elements.find(e=>e.id===id).type!=='connector');
       if(!members.length||typeof g.id!=='string'||ids.has(g.id)||groups.some(x=>x.id===g.id))continue;
