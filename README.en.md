@@ -135,6 +135,8 @@ On first use of the new file library, a project saved by an older version in `lo
 
 ### PPTX import
 
+> **Early preview**: PPTX import is in an early validation stage, and complex files may not match PowerPoint exactly. Please report problems in [GitHub Issues](https://github.com/lhy-cpu/Drawer_Engine_AI/issues), ideally with a sample file.
+
 Use **“从文件导入” (Import from file)** in the JSON window, or drop a `.pptx` onto the page. Legacy binary `.ppt` files must first be saved as `.pptx` in PowerPoint.
 
 - **Page selection**: multi-slide decks first list every slide (title, object count, hidden state). Choose the slides to import; visible slides are selected by default. Each slide becomes an independent file. Files that use a master, layouts or a theme open this window even when they have a single slide.
